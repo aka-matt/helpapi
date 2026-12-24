@@ -30,6 +30,7 @@ pub struct RequestRecord {
     pub latency_ms: u64,
     /// ID of the matched rule, if any.
     pub rule_id: Option<String>,
+    pub upstream_url: Option<String>,
     /// Type of decision that was made.
     pub decision_type: DecisionType,
     /// Unique request identifier.
@@ -49,6 +50,7 @@ impl RequestRecord {
             response_body: Vec::new(),
             latency_ms: 0,
             rule_id: summary.rule_id.clone(),
+            upstream_url: summary.upstream_url.clone(),
             decision_type: DecisionType::Mock, // Default until updated
             request_id: request_id.to_string(),
         }
@@ -277,6 +279,7 @@ mod tests {
             response_body: Vec::new(),
             latency_ms: 10,
             rule_id: None,
+            upstream_url: None,
             decision_type: DecisionType::Mock,
             request_id: "1".to_string(),
         });
@@ -298,6 +301,7 @@ mod tests {
             response_body: Vec::new(),
             latency_ms: 10,
             rule_id: None,
+            upstream_url: None,
             decision_type: DecisionType::Mock,
             request_id: "1".to_string(),
         });
@@ -320,6 +324,7 @@ mod tests {
             response_body: Vec::new(),
             latency_ms: 10,
             rule_id: None,
+            upstream_url: None,
             decision_type: DecisionType::Mock,
             request_id: "1".to_string(),
         });
@@ -340,6 +345,7 @@ mod tests {
             response_body: Vec::new(),
             latency_ms: 10,
             rule_id: None,
+            upstream_url: None,
             decision_type: DecisionType::Mock,
             request_id: "1".to_string(),
         });
@@ -353,6 +359,7 @@ mod tests {
             response_body: Vec::new(),
             latency_ms: 20,
             rule_id: None,
+            upstream_url: None,
             decision_type: DecisionType::Mock,
             request_id: "2".to_string(),
         });

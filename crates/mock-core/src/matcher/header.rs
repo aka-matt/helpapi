@@ -29,9 +29,10 @@ impl HeaderMatcher {
     pub fn new(headers: HashMap<String, String>) -> Self {
         Self { headers }
     }
-
+}
+impl FromIterator<(String, String)> for HeaderMatcher {
     /// Creates a new header matcher from an iterator of (key, value) pairs.
-    pub fn from_iter<I>(iter: I) -> Self
+    fn from_iter<I>(iter: I) -> Self
     where
         I: IntoIterator<Item = (String, String)>,
     {

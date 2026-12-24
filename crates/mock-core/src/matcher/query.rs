@@ -29,9 +29,10 @@ impl QueryMatcher {
     pub fn new(query: HashMap<String, String>) -> Self {
         Self { query }
     }
-
+}
+impl FromIterator<(String, String)> for QueryMatcher {
     /// Creates a new query matcher from an iterator of (key, value) pairs.
-    pub fn from_iter<I>(iter: I) -> Self
+    fn from_iter<I>(iter: I) -> Self
     where
         I: IntoIterator<Item = (String, String)>,
     {

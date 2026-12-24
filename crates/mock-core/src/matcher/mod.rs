@@ -61,6 +61,21 @@ pub trait Matcher: Send + Sync {
     fn name(&self) -> &str;
 }
 
+/// Exact match on the decoded body, including its type.
+pub struct BodyMatcher(pub crate::BodyData);
+impl Matcher for BodyMatcher {
+    fn name(&self) -> &str {
+        "body"
+    }
+    fn match_request(&self, request: &crate::RequestData) -> MatcherResult {
+        if request.body == self.0 {
+            MatcherResult::match_with(HashMap::new(), 10)
+        } else {
+            MatcherResult::no_match()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

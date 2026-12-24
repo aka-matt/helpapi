@@ -438,10 +438,10 @@ fn transform_config() -> &'static str {
                     "type": "forward",
                     "upstream": "http://httpbin.org",
                     "request_transforms": [
-                        {"type": "SetHeader", "name": "X-Request-Id", "value": "test-123"}
+                        {"type": "set_header", "name": "X-Request-Id", "value": "test-123"}
                     ],
                     "response_transforms": [
-                        {"type": "SetJsonPointer", "path": "/transformed", "value": true}
+                        {"type": "set_json_pointer", "path": "/transformed", "value": true}
                     ]
                 }
             }
@@ -566,4 +566,78 @@ async fn test_timeout_config_is_parsed() {
         }
         _ => panic!("Expected Mock decision for timeout test route"),
     }
+}
+
+#[tokio::test]
+async fn live_limits_templates_events_and_failed_reload() {
+    use mock_http::RuntimeEvent;
+    let mut cfg = serde_json::json!({
+        "version":1,"server":{"port":0},"defaults":{},
+        "routes":[{"id":"item","priority":1,"match_rule":{"path":"/item/:id","body":{"text":"yes"}},
+            "action":{"type":"mock","response":{"status":200,"headers":{"X-Id":"{{path.id}}","Set-Cookie":"secret"},
+                "json_body":{"nested":["{{path.id}}"]}}}}],
+        "unmatched":{"action":{"type":"mock","response":{"status":409,"binary_body":"AP8="}}}
+    });
+    let mut runtime = mock_runtime::Runtime::new(&cfg.to_string()).await.unwrap();
+    runtime.start().await.unwrap();
+    let mut events = runtime.subscribe();
+    let addr = runtime.local_addr().unwrap();
+    let url = format!("http://{addr}/item/42");
+    let client = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .build()
+        .unwrap();
+    let post = |body: &'static str| {
+        client
+            .post(&url)
+            .header("authorization", "Bearer secret")
+            .body(body)
+            .send()
+    };
+    let r = post("yes").await.unwrap();
+    assert_eq!(r.headers()["x-id"], "42");
+    assert_eq!(r.text().await.unwrap(), r#"{"nested":["42"]}"#);
+    let mut started = None;
+    loop {
+        let event = events
+            .recv_timeout(Duration::from_secs(2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!format!("{event:?}").contains("secret"));
+        match event {
+            RuntimeEvent::RequestStarted {
+                summary,
+                request_id,
+            } => {
+                assert_eq!(summary.rule_id.as_deref(), Some("item"));
+                assert_eq!(summary.body, b"yes");
+                started = Some(request_id);
+            }
+            RuntimeEvent::RequestCompleted { result, request_id } => {
+                assert_eq!(started, Some(request_id));
+                assert_eq!(result.body, br#"{"nested":["42"]}"#);
+                assert!(result.headers.iter().any(|(k, v)| k == "x-id" && v == "42"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    let r = post("no").await.unwrap();
+    assert_eq!(r.status(), 409);
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &[0, 255]);
+    cfg["defaults"]["max_body_bytes"] = 4.into();
+    runtime.reload(&cfg.to_string()).await.unwrap();
+    assert_eq!(runtime.local_addr(), Some(addr));
+    assert_eq!(post("yes").await.unwrap().status(), 413);
+    assert_eq!(post("12345").await.unwrap().status(), 413);
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    cfg["server"]["port"] = occupied.local_addr().unwrap().port().into();
+    assert!(runtime.reload(&cfg.to_string()).await.is_err());
+    assert_eq!(post("no").await.unwrap().status(), 409);
+    cfg["server"] =
+        serde_json::json!({"port":0,"keystore_file":"missing.jks","keystore_password":"test"});
+    assert!(runtime.reload(&cfg.to_string()).await.is_err());
+    assert_eq!(post("no").await.unwrap().status(), 409);
+    runtime.stop().await.unwrap();
 }

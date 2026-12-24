@@ -23,4 +23,3 @@ serde_path_to_error = "0.1"
 thiserror = "2"
 tracing = "0.1"
 url = "2"
-uuid = { version = "1", features = ["v4", "serde"] }

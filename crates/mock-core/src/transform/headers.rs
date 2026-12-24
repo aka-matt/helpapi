@@ -36,12 +36,10 @@ impl SetHeader {
 impl Transform for SetHeader {
     fn transform_request(&self, mut request: RequestData) -> Result<RequestData, TransformError> {
         let value = self.apply_template(&request.path_params);
-        // Replace existing header or append new one
-        if let Some((_, v)) = request.headers.iter_mut().find(|(k, _)| k == &self.name) {
-            *v = value;
-        } else {
-            request.headers.push((self.name.clone(), value));
-        }
+        request
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(&self.name));
+        request.headers.push((self.name.clone(), value));
         Ok(request)
     }
 
@@ -50,11 +48,10 @@ impl Transform for SetHeader {
         mut response: ResponseData,
     ) -> Result<ResponseData, TransformError> {
         let value = self.apply_template(&response.path_params);
-        if let Some((_, v)) = response.headers.iter_mut().find(|(k, _)| k == &self.name) {
-            *v = value;
-        } else {
-            response.headers.push((self.name.clone(), value));
-        }
+        response
+            .headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(&self.name));
+        response.headers.push((self.name.clone(), value));
         Ok(response)
     }
 

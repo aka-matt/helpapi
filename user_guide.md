@@ -55,7 +55,7 @@
 | 静态 Mock 响应 | 根据 Method / Path / Header / Query / Body 匹配，返回固定 JSON、Text 或 Binary 内容 |
 | 动态参数提取 | Path 中支持 `:param` 形式（如 `/users/:id`），可被响应模板引用 |
 | 上游转发 | 命中转发规则后，将请求转发到 `upstream`，并执行请求 / 响应转换链 |
-| Header / Query 改写 | 添加、移除、覆写请求和响应的 Header / Query 参数 |
+| Header / Query 改写 | 改写请求和响应的 Header，以及请求的 Query 参数 |
 | JSON Pointer 改写 | 基于 [RFC 6901](https://datatracker.ietf.org/doc/html/rfc6901) 的 JSON Pointer 修改 JSON Body |
 | 配置热重载 | 修改 JSON 文件后自动重新加载，无需重启服务（失败时保留旧配置） |
 | HTTPS / JKS | 支持使用 JKS（Java KeyStore）证书库启动 HTTPS 服务 |
@@ -88,7 +88,6 @@ helpapi/
 │   ├── mock-wasm/                  # WASM 绑定（供浏览器 / Node.js 使用）
 │   └── mock-integration-tests/     # 集成测试
 ├── examples/                       # 可直接拿来跑的示例配置
-├── docs/                           # 设计与规划文档
 ├── helpapi.md                      # 中文实施文档（架构、设计决策来源）
 ├── CLAUDE.md                       # 给 AI 助手的项目说明
 └── user_guide.md                   # 本文件
@@ -97,9 +96,12 @@ helpapi/
 ### 3.2 Crate 依赖关系
 
 ```
-mock-cli        ─┐
-                 ├─→ mock-runtime ─→ mock-http ─┬─→ mock-core
-mock-wasm ───────┘                               └─→ mock-config
+mock-cli → mock-runtime, mock-http, mock-config
+mock-runtime → mock-http, mock-config, mock-core
+mock-http → mock-core
+mock-config → mock-core
+mock-wasm → mock-config, mock-core
+mock-integration-tests → mock-runtime, mock-http, mock-core
 ```
 
 **核心约束**：`mock-core` 不依赖任何网络、终端、CLI、WASM 运行时；它只处理纯数据和决策逻辑。
@@ -157,13 +159,13 @@ cargo build --release
 ./target/release/mock-api run --config examples/basic.json
 ```
 
-启动后默认监听 `127.0.0.1:8081`。测试一下：
+启动后默认监听 `127.0.0.1:8080`。可用以下命令查询用户。
 
 ```bash
-curl -i http://127.0.0.1:8081/posts/1
+curl -i http://127.0.0.1:8080/users/1
 ```
 
-你将得到来自上游 `https://jsonplaceholder.typicode.com` 的响应（因为示例中 `/posts/:id` 是转发规则）。
+该路由返回本地用户 Alice 的 JSON。测试代理时请另行启动 `examples/proxy.json`，再访问 `http://127.0.0.1:8081/posts/1`。
 
 ### 4.4 用 TUI 模式查看请求
 
@@ -245,9 +247,9 @@ wasm-pack build crates/mock-wasm --target web
 
 构建产物默认输出到 `crates/mock-wasm/pkg/`，包含：
 
-- `helpapi_mock_wasm_bg.wasm`
-- `helpapi_mock_wasm.js` / `.d.ts`
-- `helpapi_mock_wasm_bg.js`（仅 bundler 模式）
+- `mock_wasm_bg.wasm`
+- `mock_wasm.js` / `.d.ts`
+- `mock_wasm_bg.js`（仅 bundler 模式）
 
 ### 5.5 交叉编译（可选）
 
@@ -282,6 +284,8 @@ cargo test --workspace             # 一次性全部
 
 ```bash
 wasm-pack test --node crates/mock-wasm
+wasm-pack build crates/mock-wasm --target nodejs
+node crates/mock-wasm/smoke.cjs
 ```
 
 ### 6.3 调试日志
@@ -418,7 +422,7 @@ mock-api version
 | --- | --- | --- | --- |
 | `version` | u32 | 是 | 配置格式版本，当前必须为 `1` |
 | `server` | object | 是 | 监听地址 / 端口 / TLS |
-| `defaults` | object | 是 | 全局默认值（超时、Body 大小） |
+| `defaults` | object | 否 | 全局默认值（超时、Body 大小） |
 | `routes` | array | 是 | 路由规则列表（可为空数组） |
 | `unmatched` | object | 否 | 未匹配时的兜底动作 |
 
@@ -436,8 +440,8 @@ mock-api version
 
 | 字段 | 类型 | 必填 | 说明 |
 | --- | --- | --- | --- |
-| `host` | string | 是 | 监听地址；默认 `127.0.0.1`；公开监听建议 `0.0.0.0` 并自行评估风险 |
-| `port` | u16 | 是 | 监听端口 |
+| `host` | string | 否 | 默认 `127.0.0.1` |
+| `port` | u16 | 否 | 默认 `8080` |
 | `keystore_file` | string | 否 | 启用 HTTPS：JKS 证书库路径；存在时启用 TLS |
 | `keystore_password` | string | 当设置了 `keystore_file` 时必填 | JKS 完整性密码（明文） |
 | `key_password` | string | 否 | 私钥密码；缺省回退到 `keystore_password` |
@@ -458,6 +462,8 @@ mock-api version
 | `upstream_timeout_ms` | u64 | `10000` | 上游请求超时（毫秒） |
 | `max_body_bytes` | usize | `1048576` (1 MiB) | 请求 / 响应 Body 最大字节数；超出返回 `413 Payload Too Large` |
 
+省略 `defaults` 或其中任一字段会填入默认值。上游响应在读取及转换后分别检查大小，本地响应在模板渲染后检查。热重载会更新规则、超时和大小限制。监听地址、端口或 TLS 配置发生变化时，程序先准备新服务，失败则保留旧服务。已开始的请求沿用原配置。
+
 ### 8.4 `routes[]`
 
 每条路由形如：
@@ -473,9 +479,9 @@ mock-api version
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
-| `id` | string | **必须全局唯一**，用于决策解释 |
+| `id` | string | 必须非空且全局唯一，保留名称 `__unmatched__` 供兜底使用 |
 | `priority` | i32 | 越大越先匹配；相同 `priority` 时按声明顺序；建议保持非负 |
-| `match_rule` | object | 匹配条件，至少要有一种条件；详见 [第 9 节](#9-匹配器match详解) |
+| `match_rule` | object | 空匹配条件会产生警告并匹配全部请求 |
 | `action` | object | 命中后执行的动作；详见 [第 10 节](#10-动作action详解) |
 
 ### 8.5 `action`
@@ -499,9 +505,12 @@ mock-api version
 | --- | --- | --- |
 | `status` | u16 | HTTP 状态码 |
 | `headers` | object | 响应 Header（键名大小写不敏感） |
-| `json_body` | object/null | JSON 响应体；与 `text_body` 至少设其一 |
+| `json_body` | JSON | JSON 响应体 |
+| `binary_body` | array/string | 字节数组或标准 Base64，例如 `[0,255]` 或 `"AP8="` |
 | `text_body` | string/null | 纯文本响应体 |
 | `delay_ms` | u64/null | 发送前的延迟毫秒数（用于模拟慢响应） |
+
+响应体三选一。1xx、204、205、304 可以省略响应体。文本、JSON 字符串值及响应头值支持 `{{path.id}}`。例如 `/users/:id` 匹配 `/users/42` 后会将 `"user-{{path.id}}"` 渲染为 `"user-42"`。
 
 #### 8.5.2 `forward`
 
@@ -519,6 +528,8 @@ mock-api version
 | `upstream` | string | 是 | 上游基础 URL；必须以 `http://` 或 `https://` 开头，且包含 host |
 | `request_transforms` | array | 否 | 转发前的请求转换链，按数组顺序依次执行 |
 | `response_transforms` | array | 否 | 上游响应返回后的转换链 |
+
+请求路径追加到上游基础路径。转发计划已包含转换后的 Header、Query 和 Body。普通路由和兜底使用相同的请求及响应转换流程。
 
 > 注意：转发时 `host / content-length / connection` 等 hop-by-hop Header 会被重算或剥离，避免上游出现歧义。
 
@@ -553,6 +564,10 @@ mock-api version
 | `INVALID_UPSTREAM_URL` | Error | `upstream` 不是合法 URL | 用 `http://` 或 `https://` 开头 |
 | `INVALID_JSON_POINTER` | Error | JSON Pointer 格式错误 | 按 RFC 6901 编写（必须以 `/` 开头） |
 | `EMPTY_MATCH_RULE` | Warning | 没有任何匹配条件 | 至少添加 `method` 或 `path` |
+| `INVALID_ROUTE_ID` | Error | ID 为空或保留名称 | 更换 ID |
+| `INVALID_RESPONSE_BODY` | Error | 响应体缺失或冲突 | 选择一种响应体 |
+| `INVALID_STATUS` | Error | 状态码超出范围 | 使用 100–599 |
+| `INVALID_TRANSFORM` | Error | 转换位置不适用 | Query 仅用于请求，状态码仅用于响应 |
 
 ---
 
@@ -577,6 +592,8 @@ mock-api version
 | `headers` | object | 所有出现的键值必须相等（大小写不敏感） |
 | `query` | object | 所有出现的键值必须相等 |
 | `body` | object | Body 匹配：`{ "json": {...} }` / `{ "text": "..." }` / `{ "binary": "..." }` |
+
+Body 按类型及内容精确匹配。JSON 以解析后的值比较，文本以字符串比较，二进制以字节比较。对于可解码为文本的二进制请求请发送 `Content-Type: application/octet-stream`。要将数字等 JSON 字面值作为普通文本匹配，请使用 `text/plain`。
 
 ### 9.1 Path 模式语法
 
@@ -795,7 +812,7 @@ TUI 与日志中默认会遮罩以下 Header：
 - `cookie`
 - `set-cookie`
 
-显示为 `Authorization: Bearer ****`。
+TUI 将敏感值显示为 `***MASKED***`。请求日志省略 Header。Body 和 URL 仍可能含有敏感数据。
 
 ---
 
@@ -810,7 +827,7 @@ TUI 与日志中默认会遮罩以下 Header：
     ./target/release/mock-api run --config examples/basic.json --log-format json
   ```
 
-日志中典型事件类型：
+运行时事件通道提供以下事件类型。标准日志记录请求 ID、规则 ID、状态码和耗时。
 
 - `ServerStarted { address }`
 - `ConfigReloaded { rule_count }`
@@ -861,7 +878,7 @@ mock-wasm
 
 1. 把 `crates/mock-wasm/` 整个目录拷出；
 2. 把 `crates/mock-core/` 与 `crates/mock-config/` 一并拷出；
-3. 修改 `Cargo.toml` 中的依赖路径为相对路径或新仓库内路径：
+3. 保留根 `Cargo.toml` 中的 workspace 包属性及依赖配置，成员只列出上面三个 crate。检查相对路径。
    ```toml
    [dependencies]
    mock-core = { path = "../mock-core" }
@@ -879,7 +896,7 @@ mock-wasm
 # 安装 wasm-pack（一次性）
 curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
 
-# 三种 target 任选
+# 三种 target 任选，默认输出目录相同，后一次构建会覆盖前一次
 wasm-pack build crates/mock-wasm --target bundler  # 默认，推荐
 wasm-pack build crates/mock-wasm --target nodejs
 wasm-pack build crates/mock-wasm --target web
@@ -889,9 +906,9 @@ wasm-pack build crates/mock-wasm --target web
 
 ```
 crates/mock-wasm/pkg/
-├── helpapi_mock_wasm_bg.wasm
-├── helpapi_mock_wasm.js
-├── helpapi_mock_wasm.d.ts
+├── mock_wasm_bg.wasm
+├── mock_wasm.js
+├── mock_wasm.d.ts
 └── ...
 ```
 
@@ -942,7 +959,7 @@ crates/mock-wasm/pkg/
 - `{"text": "..."}` —— 文本；
 - `{"json": { ... }}` —— JSON 值；
 - `{"binary": "base64..."}` —— 二进制；
-- 也可以直接传原生字符串。
+- 二进制也接受字节数组，输出统一使用字节数组。字面文本 empty 请用 `{"text":"empty"}`。
 
 #### `ResponseData`
 
@@ -1019,9 +1036,8 @@ WASM 错误以 `JsValue` 字符串形式抛出，前缀标明类型：
 ### 15.7 在 Node.js 中使用（完整示例）
 
 ```javascript
-import init, { WasmMockEngine, validate_config } from 'helpapi-mock-wasm';
-
-await init(); // 初始化 WASM
+// 在仓库根目录运行 CommonJS 文件，先用 --target nodejs 构建。
+const { WasmMockEngine, validate_config } = require('./crates/mock-wasm/pkg/mock_wasm.js');
 
 const configJson = JSON.stringify({
   version: 1,
@@ -1059,30 +1075,22 @@ const requestJson = JSON.stringify({
 const decisionJson = engine.decide(requestJson);
 console.log('decision:', JSON.parse(decisionJson));
 
-// 4) 响应转换（仅在 forward 场景）
-const contextJson = JSON.stringify({
-  route_id: 'proxy',
-  path_params: {},
-  matched_rules: [],
-});
-
-const responseJson = JSON.stringify({
-  status: 200,
-  headers: [],
-  body: { json: { hello: 'world' } },
-  delay_ms: null,
-  path_params: {},
-});
-
-const transformed = engine.transform_response(contextJson, responseJson);
-console.log('transformed:', JSON.parse(transformed));
+// 4) 仅在返回 Forward 时调用响应转换。这里使用模拟上游数据。
+const forward = JSON.parse(decisionJson).Forward;
+if (forward) {
+  const response = {status: 200, headers: [], body: {json: {hello: 'world'}}};
+  console.log(engine.transform_response(JSON.stringify(forward.plan.context), JSON.stringify(response)));
+}
+engine.free();
 ```
 
 ### 15.8 在浏览器中使用
 
+使用 `--target web` 构建，将 HTML 放在 `crates/mock-wasm/` 下，通过本地 HTTP 服务打开。
+
 ```html
 <script type="module">
-  import init, { WasmMockEngine, validate_config } from './pkg/helpapi_mock_wasm.js';
+  import init, { WasmMockEngine, validate_config } from './pkg/mock_wasm.js';
   await init();
 
   const config = `{
@@ -1105,24 +1113,7 @@ console.log('transformed:', JSON.parse(transformed));
 
 ### 15.9 在其他程序中使用
 
-任何能加载 WebAssembly 的环境都可以复用这套引擎，例如：
-
-- **Node.js**：见 15.7；
-- **浏览器**：见 15.8；
-- **Deno**：直接 import wasm-pack 生成的 `helpapi_mock_wasm.js` 即可；
-- **Go**：`wasmtime-go` 加载 `.wasm`，调用导出的 `validate_config` / `WasmMockEngine.decide` 等；
-- **Python**：`wasmer-python` 或 `wasmtime-py`；
-- **C / C++**：`wasmtime-cpp` 或 `wasi-sdk` 编译时静态嵌入；
-- **Java**：`wasmtime-java` 或 `Chicory`。
-
-调用模式统一：
-
-1. 实例化模块；
-2. 调用 `validate_config(ptr, len)`；
-3. 创建 `WasmMockEngine`（在 Rust 端即 `WasmMockEngine::new(config_json)`）；
-4. 反复调用 `decide` / `transform_response`，传入 JSON 字符串。
-
-> 由于输入输出都是 JSON 字符串，跨语言集成几乎没有摩擦。
+浏览器和 Node.js 使用 wasm-bindgen 生成的 JavaScript 绑定。其他语言可通过 Node.js 子进程调用这些绑定，也可以自行提供兼容的宿主接口。原始 WASM 文件依赖生成的绑定，不能直接按普通 C 函数传入 JSON 字符串。
 
 ---
 
@@ -1133,7 +1124,7 @@ console.log('transformed:', JSON.parse(transformed));
 改 `server.port`，或关闭占用端口的进程：
 
 ```bash
-lsof -i :8081
+lsof -i :8080
 ```
 
 ### 16.2 配置文件错误：版本不对
@@ -1177,7 +1168,7 @@ lsof -i :8081
 | 文件 | 说明 |
 | --- | --- |
 | `examples/basic.json` | 基础 Mock + 上游转发示例 |
-| `examples/proxy.json` | 纯转发代理示例（jsonplaceholder / httpbin） |
+| `examples/basic.json` | 本地用户查询和创建 |
 | `examples/transforms.json` | 各种 Header / JSON / 延迟 / Body 转换示例 |
 | `examples/https.json` | HTTPS + JKS 证书库示例（监听 8443） |
 
@@ -1258,7 +1249,7 @@ mock-api version
 ## 附录 C：WASM 速查
 
 ```javascript
-import init, { WasmMockEngine, validate_config } from 'helpapi-mock-wasm';
+import init, { WasmMockEngine, validate_config } from './pkg/mock_wasm.js';
 
 await init();
 

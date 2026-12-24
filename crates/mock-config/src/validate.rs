@@ -24,8 +24,21 @@ pub fn validate(config: &Config) -> Vec<ValidationIssue> {
     validate_tls(config, &mut issues);
     validate_route_ids(config, &mut issues);
     validate_priorities(config, &mut issues);
-    validate_forward_urls(config, &mut issues);
-    validate_transform_paths(config, &mut issues);
+    for (i, route) in config.routes.iter().enumerate() {
+        if route.id == "__unmatched__" || route.id.trim().is_empty() {
+            issues.push(ValidationIssue {
+                code: "INVALID_ROUTE_ID".into(),
+                path: format!("/routes/{i}/id"),
+                message: "empty or reserved route id".into(),
+                severity: ValidationSeverity::Error,
+                suggestion: None,
+            });
+        }
+        validate_action(&route.action, &format!("/routes/{i}/action"), &mut issues);
+    }
+    if let Some(fallback) = &config.unmatched {
+        validate_action(&fallback.action, "/unmatched/action", &mut issues);
+    }
     validate_match_rules(config, &mut issues);
 
     issues
@@ -105,17 +118,76 @@ fn validate_priorities(config: &Config, issues: &mut Vec<ValidationIssue>) {
     }
 }
 
-fn validate_forward_urls(config: &Config, issues: &mut Vec<ValidationIssue>) {
-    for (i, route) in config.routes.iter().enumerate() {
-        if let Action::Forward { upstream, .. } = &route.action {
-            if let Err(e) = validate_url(upstream) {
-                issues.push(ValidationIssue {
-                    code: "INVALID_UPSTREAM_URL".to_string(),
-                    path: format!("/routes/{}/action/upstream", i),
-                    message: format!("invalid upstream URL '{}': {}", upstream, e),
-                    severity: ValidationSeverity::Error,
-                    suggestion: Some("provide a valid HTTP/HTTPS URL".to_string()),
-                });
+fn validate_action(action: &Action, base: &str, issues: &mut Vec<ValidationIssue>) {
+    let mut error = |code: &str, field: &str, message: &str| {
+        issues.push(ValidationIssue {
+            code: code.into(),
+            path: format!("{base}/{field}"),
+            message: message.into(),
+            severity: ValidationSeverity::Error,
+            suggestion: None,
+        })
+    };
+    match action {
+        Action::Mock { response: r } => {
+            if !(100..=599).contains(&r.status) {
+                error("INVALID_STATUS", "response/status", "expected 100..599");
+            }
+            let bodies = [
+                r.json_body.is_some(),
+                r.text_body.is_some(),
+                r.binary_body.is_some(),
+            ]
+            .into_iter()
+            .filter(|b| *b)
+            .count();
+            if bodies > 1 || (bodies == 0 && !matches!(r.status, 100..=199 | 204 | 205 | 304)) {
+                error(
+                    "INVALID_RESPONSE_BODY",
+                    "response",
+                    "choose one of json_body, text_body or binary_body",
+                );
+            }
+        }
+        Action::Forward {
+            upstream,
+            request_transforms,
+            response_transforms,
+        } => {
+            if let Err(msg) = validate_url(upstream) {
+                error("INVALID_UPSTREAM_URL", "upstream", &msg);
+            }
+            for (name, chain) in [
+                ("request_transforms", request_transforms),
+                ("response_transforms", response_transforms),
+            ] {
+                for (i, t) in chain.iter().enumerate() {
+                    let field = format!("{name}/{i}");
+                    match t {
+                        Transform::SetJsonPointer { path, .. }
+                        | Transform::RemoveJsonPointer { path } => {
+                            if let Err(msg) = validate_json_pointer(path) {
+                                error("INVALID_JSON_POINTER", &field, &msg);
+                            }
+                        }
+                        Transform::SetStatus { .. } if name == "request_transforms" => {
+                            error("INVALID_TRANSFORM", &field, "set_status is response only")
+                        }
+                        Transform::SetStatus { status } if !(100..=599).contains(status) => {
+                            error("INVALID_STATUS", &field, "expected 100..599")
+                        }
+                        Transform::SetQuery { .. } | Transform::RemoveQuery { .. }
+                            if name == "response_transforms" =>
+                        {
+                            error(
+                                "INVALID_TRANSFORM",
+                                &field,
+                                "query transforms are request only",
+                            )
+                        }
+                        _ => {}
+                    }
+                }
             }
         }
     }
@@ -138,63 +210,18 @@ fn validate_url(url: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_transform_paths(config: &Config, issues: &mut Vec<ValidationIssue>) {
-    for (ri, route) in config.routes.iter().enumerate() {
-        // Check each transform for valid JSON Pointer syntax
-        let transforms: Vec<(&Transform, usize)> = match &route.action {
-            Action::Forward {
-                request_transforms,
-                response_transforms,
-                ..
-            } => request_transforms
-                .iter()
-                .enumerate()
-                .chain(response_transforms.iter().enumerate())
-                .map(|(i, t)| (t, i))
-                .collect(),
-            Action::Mock { .. } => Vec::new(),
-        };
-
-        for (transform, ti) in transforms {
-            if let Transform::SetJsonPointer { path, .. } | Transform::RemoveJsonPointer { path } =
-                transform
-            {
-                if let Err(e) = validate_json_pointer(path) {
-                    issues.push(ValidationIssue {
-                        code: "INVALID_JSON_POINTER".to_string(),
-                        path: format!("/routes/{}/action/transforms/{}", ri, ti),
-                        message: format!("invalid JSON Pointer '{}': {}", path, e),
-                        severity: ValidationSeverity::Error,
-                        suggestion: Some(
-                            "use RFC 6901 JSON Pointer format (e.g., /foo/bar or /a/b/0)"
-                                .to_string(),
-                        ),
-                    });
-                }
-            }
-        }
-    }
-}
-
 fn validate_json_pointer(path: &str) -> Result<(), String> {
     // JSON Pointer must start with /
     if !path.starts_with('/') {
         return Err("must start with /".to_string());
     }
 
-    // Check for valid characters
-    for (i, c) in path.char_indices() {
-        if i == 0 && c == '/' {
-            continue;
+    let mut chars = path.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' && !matches!(chars.next(), Some('0' | '1')) {
+            return Err("invalid JSON Pointer escape".into());
         }
-        // Per RFC 6901: ~0 for ~, ~1 for /
-        // Alphanumeric, _, -, ., /, ~, and percent-encoded
-        if c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '~' || c == '/' {
-            continue;
-        }
-        return Err(format!("invalid character '{}' at position {}", c, i));
     }
-
     Ok(())
 }
 
@@ -261,6 +288,7 @@ mod tests {
                             headers: HashMap::new(),
                             json_body: Some(serde_json::json!({"ok": true})),
                             text_body: None,
+                            binary_body: None,
                             delay_ms: None,
                         },
                     },
@@ -325,6 +353,7 @@ mod tests {
                     headers: HashMap::new(),
                     json_body: None,
                     text_body: None,
+                    binary_body: None,
                     delay_ms: None,
                 },
             },

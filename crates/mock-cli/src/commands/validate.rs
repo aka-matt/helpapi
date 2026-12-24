@@ -34,7 +34,10 @@ impl Command for ValidateCommand {
         };
 
         match mock_config::parse_and_validate(&content) {
-            Ok(_) => {
+            Ok(config) => {
+                for issue in mock_config::validate(&config) {
+                    eprintln!("Warning {} {}: {}", issue.code, issue.path, issue.message);
+                }
                 println!("Config is valid");
                 ExitCode::SUCCESS
             }

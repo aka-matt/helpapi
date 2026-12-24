@@ -7,7 +7,7 @@ use crate::{Config, ConfigError};
 /// Maps serde JSON errors to ConfigError::Parse with JSON Pointer path context.
 pub fn parse_json(input: &str) -> Result<Config, ConfigError> {
     let mut de = serde_json::Deserializer::from_str(input);
-    serde_path_to_error::deserialize(&mut de).map_err(|e| {
+    let config = serde_path_to_error::deserialize(&mut de).map_err(|e| {
         let path = e.path();
         let path_str = path.to_string();
         // Convert dot notation (dependencies.serde.version) to JSON Pointer format (/dependencies/serde/version)
@@ -21,7 +21,9 @@ pub fn parse_json(input: &str) -> Result<Config, ConfigError> {
         } else {
             ConfigError::Parse(format!("at {}: {}", json_pointer, e))
         }
-    })
+    })?;
+    de.end().map_err(|e| ConfigError::Parse(e.to_string()))?;
+    Ok(config)
 }
 
 /// Parses a JSON string and validates the resulting Config.
@@ -31,11 +33,14 @@ pub fn parse_json(input: &str) -> Result<Config, ConfigError> {
 /// or to distinguish parse errors from validation errors.
 pub fn parse_and_validate(input: &str) -> Result<Config, ConfigError> {
     let config = parse_json(input)?;
-    let issues = crate::validate::validate(&config);
+    let issues: Vec<_> = crate::validate::validate(&config)
+        .into_iter()
+        .filter(|i| i.severity == crate::ValidationSeverity::Error)
+        .collect();
     if !issues.is_empty() {
         let messages: Vec<String> = issues
             .iter()
-            .map(|issue| format!("{}: {}", issue.path, issue.message))
+            .map(|issue| format!("{} {}: {}", issue.code, issue.path, issue.message))
             .collect();
         return Err(ConfigError::Validation(messages.join("; ")));
     }
@@ -76,6 +81,7 @@ mod tests {
                         headers: HashMap::new(),
                         json_body: Some(serde_json::json!({"id": 1})),
                         text_body: None,
+                        binary_body: None,
                         delay_ms: None,
                     },
                 },
@@ -141,5 +147,24 @@ mod tests {
         // Empty routes is valid
         let result = parse_and_validate(json);
         assert!(result.is_ok());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn defaults_and_fallback_validation() {
+    let mut config = serde_json::json!({"version":1,"server":{},"defaults":{},"routes":[]});
+    let parsed = parse_and_validate(&config.to_string()).unwrap();
+    assert_eq!(parsed.defaults, crate::DefaultsConfig::default());
+    assert_eq!(parsed.server, crate::ServerConfig::default());
+    for action in [
+        serde_json::json!({"type":"mock","response":{"status":200}}),
+        serde_json::json!({"type":"mock","response":{"status":200,"text_body":"x","binary_body":[0]}}),
+        serde_json::json!({"type":"forward","upstream":"file:///tmp/test"}),
+        serde_json::json!({"type":"forward","upstream":"http://example.org","request_transforms":[{"type":"set_status","status":200}]}),
+        serde_json::json!({"type":"forward","upstream":"http://example.org","response_transforms":[{"type":"remove_json_pointer","path":"/a~2"}]}),
+    ] {
+        config["unmatched"] = serde_json::json!({"action":action});
+        assert!(parse_and_validate(&config.to_string()).is_err());
     }
 }

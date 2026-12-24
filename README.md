@@ -5,7 +5,7 @@ A Rust Mock API CLI tool with WASM export capability.
 `helpapi` reads mock rules from a JSON config, runs a local HTTP/HTTPS mock
 server, optionally forwards requests to upstream APIs with JSON Pointer
 transforms, and exposes a Ratatui terminal UI. The same rule engine is also
-published as a WebAssembly package for browser and Node.js reuse.
+available as a buildable WebAssembly package for browser and Node.js reuse.
 
 The CLI binary is named `mock-api`.
 
@@ -25,7 +25,7 @@ The CLI binary is named `mock-api`.
 
 ## Architecture
 
-The project is a Cargo workspace of six crates with a strict one-way
+The project is a Cargo workspace of seven crates with a strict one-way
 dependency direction. `mock-core` has zero dependencies on network, terminal,
 or WASM layers — it is pure decision logic.
 
@@ -44,8 +44,14 @@ flowchart LR
     CLI --> Runtime
     Runtime --> HTTP
     HTTP --> Core
-    HTTP --> Config
-    Core --> Config
+    Config --> Core
+    CLI --> Config
+    CLI --> HTTP
+    Runtime --> Config
+    Runtime --> Core
+    Tests[mock-integration-tests] --> HTTP
+    Tests --> Runtime
+    Tests --> Core
     WASM --> Core
     WASM --> Config
     WASM --> Browser
@@ -104,7 +110,7 @@ The release binary is at `target/release/mock-api`
 Then in another terminal:
 
 ```bash
-curl -i http://127.0.0.1:8081/posts/1
+curl -i http://127.0.0.1:8080/users/1
 ```
 
 ### Other commands
@@ -129,14 +135,14 @@ to navigate, `/` filter, `Tab` switch panel, `Enter` details, `?` help.
 
 ## Configuration (excerpt)
 
-The config has four top-level fields: `version`, `server`, `defaults`, and
-`routes` (plus an optional `unmatched` fallback). Full reference:
+The config uses these top-level fields: `version`, `server`, `defaults`, and
+`routes` (defaults and the unmatched fallback are optional). Full reference:
 [`user_guide.md`](./user_guide.md).
 
 ```json
 {
   "version": 1,
-  "server": { "host": "127.0.0.1", "port": 8081 },
+  "server": { "host": "127.0.0.1", "port": 8080 },
   "defaults": { "upstream_timeout_ms": 10000, "max_body_bytes": 1048576 },
   "routes": [
     {
@@ -148,7 +154,7 @@ The config has four top-level fields: `version`, `server`, `defaults`, and
         "response": {
           "status": 200,
           "headers": { "Content-Type": "application/json" },
-          "json_body": { "id": 1, "name": "Alice" }
+          "json_body": { "id": "{{path.id}}", "name": "Alice" }
         }
       }
     },
@@ -177,6 +183,11 @@ The config has four top-level fields: `version`, `server`, `defaults`, and
 }
 ```
 
+Use one of `json_body`, `text_body` or `binary_body`. Binary input accepts a
+byte array or Base64 string. Forwarding appends the request path to the
+upstream base path and sends the transformed query. The configured byte
+limit applies to requests, upstream bodies and final responses.
+
 Each transform is a tagged object with `type` set to one of:
 `set_header`, `remove_header`, `set_query`, `remove_query`,
 `set_json_pointer`, `remove_json_pointer`, `replace_body`, `set_status`.
@@ -192,8 +203,8 @@ or Node.js.
 ```mermaid
 flowchart LR
     subgraph Native[Native]
-      CLI2[mock-cli] --> Core[mock-core]
-      Core --> Config[mock-config]
+      CLI2[mock-cli] --> Runtime[mock-runtime] --> Core[mock-core]
+      Config[mock-config] --> Core
     end
     subgraph WASM[WASM bundle]
       WEngine[mock-wasm] --> Core
@@ -205,10 +216,16 @@ flowchart LR
     Browser --> Upstream
 ```
 
-```javascript
-import init, { WasmMockEngine, validate_config } from 'helpapi-mock-wasm';
+The bundler target provides named exports. For Node.js, build with
+`wasm-pack build crates/mock-wasm --target nodejs` and run
+`node crates/mock-wasm/smoke.cjs`. For direct browser imports, build with
+`--target web` and await the default initializer. Each build replaces `pkg/`.
 
-await init();
+```javascript
+import { WasmMockEngine, validate_config } from './crates/mock-wasm/pkg/mock_wasm.js';
+
+const configJson = JSON.stringify({ version: 1, server: {}, routes: [],
+  unmatched: {action: {type: 'mock', response: {status: 200, text_body: 'ok'}}} });
 
 const ok = JSON.parse(validate_config(configJson));
 if (!ok.ok) throw new Error(ok.error);
@@ -240,6 +257,7 @@ crates/
 ├── mock-http/         # Axum server + Reqwest upstream + TLS
 ├── mock-runtime/      # Lifecycle, hot reload, events
 ├── mock-cli/          # CLI + Ratatui TUI
+├── mock-integration-tests/ # Cross-crate tests
 └── mock-wasm/         # WASM bindings (browser / Node.js)
 examples/              # Ready-to-run sample configs
 ```

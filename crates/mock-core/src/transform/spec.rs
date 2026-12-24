@@ -6,16 +6,69 @@ use serde::{Deserialize, Serialize};
 
 /// The body data attached to a request or response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", from = "BodyInput")]
 pub enum BodyData {
     #[default]
     Empty,
     Text(String),
     Json(serde_json::Value),
-    Binary(Vec<u8>),
+    Binary(#[schemars(with = "BinaryInput")] Vec<u8>),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BodyInput {
+    String(String),
+    Tagged(TaggedBody),
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TaggedBody {
+    Text(String),
+    Json(serde_json::Value),
+    Empty,
+    Binary(#[serde(deserialize_with = "decode_binary")] Vec<u8>),
+}
+
+/// Accepted JSON representations of a binary body.
+#[derive(Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BinaryInput {
+    Raw(Vec<u8>),
+    Base64(String),
+}
+pub fn decode_binary<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<u8>, D::Error> {
+    use base64::Engine;
+    match BinaryInput::deserialize(de)? {
+        BinaryInput::Raw(v) => Ok(v),
+        BinaryInput::Base64(s) => base64::engine::general_purpose::STANDARD
+            .decode(s)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+impl From<BodyInput> for BodyData {
+    fn from(input: BodyInput) -> Self {
+        match input {
+            BodyInput::String(s) if s == "empty" => Self::Empty,
+            BodyInput::String(s) | BodyInput::Tagged(TaggedBody::Text(s)) => Self::Text(s),
+            BodyInput::Tagged(TaggedBody::Empty) => Self::Empty,
+            BodyInput::Tagged(TaggedBody::Json(v)) => Self::Json(v),
+            BodyInput::Tagged(TaggedBody::Binary(v)) => Self::Binary(v),
+        }
+    }
 }
 
 impl BodyData {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Empty => vec![],
+            Self::Json(v) => v.to_string().into_bytes(),
+            Self::Text(s) => s.as_bytes().to_vec(),
+            Self::Binary(v) => v.clone(),
+        }
+    }
+
     /// Returns true if the body is empty.
     pub fn is_empty(&self) -> bool {
         matches!(self, BodyData::Empty)

@@ -32,12 +32,9 @@ impl SetQuery {
 impl Transform for SetQuery {
     fn transform_request(&self, mut request: RequestData) -> Result<RequestData, TransformError> {
         let value = self.apply_template(&request.path_params);
-        if let Some((_, v)) = request.query.iter_mut().find(|(k, _)| k == &self.name) {
-            *v = value;
-        } else {
-            request.query.push((self.name.clone(), value));
-            request.query.sort_by(|a, b| a.0.cmp(&b.0));
-        }
+        request.query.retain(|(k, _)| k != &self.name);
+        request.query.push((self.name.clone(), value));
+        request.query.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(request)
     }
 

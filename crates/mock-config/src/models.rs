@@ -15,6 +15,7 @@ pub use mock_core::transform::spec::Transform;
 pub struct Config {
     pub version: u32,
     pub server: ServerConfig,
+    #[serde(default)]
     pub defaults: DefaultsConfig,
     pub routes: Vec<Route>,
     #[serde(default)]
@@ -35,6 +36,7 @@ impl Default for Config {
 
 /// Server binding configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct ServerConfig {
     pub host: String,
     pub port: u16,
@@ -65,6 +67,7 @@ impl Default for ServerConfig {
 
 /// Default settings applied to all routes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
 pub struct DefaultsConfig {
     pub upstream_timeout_ms: u64,
     pub max_body_bytes: usize,
@@ -129,8 +132,17 @@ pub struct Response {
     pub json_body: Option<serde_json::Value>,
     #[serde(default)]
     pub text_body: Option<String>,
+    #[serde(default, deserialize_with = "optional_binary")]
+    #[schemars(with = "Option<mock_core::transform::spec::BinaryInput>")]
+    pub binary_body: Option<Vec<u8>>,
     #[serde(default)]
     pub delay_ms: Option<u64>,
+}
+
+fn optional_binary<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<Vec<u8>>, D::Error> {
+    Option::<serde_json::Value>::deserialize(de)?
+        .map(|v| mock_core::transform::spec::decode_binary(v).map_err(serde::de::Error::custom))
+        .transpose()
 }
 
 /// Configuration for requests that match no route.
@@ -191,6 +203,7 @@ mod tests {
                         headers: HashMap::new(),
                         json_body: Some(serde_json::json!({"ok": true})),
                         text_body: None,
+                        binary_body: None,
                         delay_ms: None,
                     },
                 },

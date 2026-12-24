@@ -54,6 +54,12 @@ pub enum HttpError {
 impl From<UpstreamError> for HttpError {
     fn from(e: UpstreamError) -> Self {
         let reason = match &e {
+            UpstreamError::TooLarge { size, limit } => {
+                return HttpError::ResponseTooLarge {
+                    size: *size,
+                    limit: *limit,
+                };
+            }
             UpstreamError::Timeout { timeout_ms } => format!("timeout after {}ms", timeout_ms),
             UpstreamError::ConnectionError(_) => "connection error".to_string(),
             UpstreamError::UpstreamStatus { status, reason: _ } => {
@@ -69,6 +75,8 @@ impl From<UpstreamError> for HttpError {
 /// Errors from upstream forwarding.
 #[derive(Debug, Error)]
 pub enum UpstreamError {
+    #[error("response exceeds {limit} bytes")]
+    TooLarge { size: usize, limit: usize },
     /// Connection failed.
     #[error("connection failed: {0}")]
     ConnectionError(#[source] reqwest::Error),

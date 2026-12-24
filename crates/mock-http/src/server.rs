@@ -14,12 +14,12 @@ use tokio::sync::{RwLock, mpsc};
 use tower::ServiceBuilder;
 use tower_http::compression::CompressionLayer;
 use tower_http::trace::TraceLayer;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::client::UpstreamClient;
 use crate::error::HttpError;
 use crate::events::{DecisionType, RequestResult, RequestSummary, RuntimeEvent};
-use crate::handler::{build_mock_response, build_reject_response, handle_request};
+use crate::handler::{build_mock_response, handle_snapshot};
 
 /// Default maximum response body size in bytes (5 MiB).
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
@@ -28,7 +28,7 @@ pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 ///
 /// Passwords are held in plaintext — they come straight from the JSON config,
 /// which intentionally stores them unencrypted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TlsSettings {
     /// Path to the JKS keystore file.
     pub keystore_file: String,
@@ -40,7 +40,7 @@ pub struct TlsSettings {
 }
 
 /// Configuration for the HTTP server.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ServerConfig {
     /// Host to bind to.
     pub host: String,
@@ -117,6 +117,8 @@ impl Default for ServerConfig {
 pub struct HttpServer {
     /// The socket address the server is bound to.
     addr: SocketAddr,
+    listener: std::net::TcpListener,
+    replaced: Arc<std::sync::atomic::AtomicBool>,
     /// Channel to signal shutdown.
     shutdown_tx: oneshot::Sender<()>,
     /// Join handle for the server task.
@@ -144,17 +146,53 @@ impl HttpServer {
         engine: Arc<RwLock<Engine>>,
         events: Option<mpsc::Sender<RuntimeEvent>>,
     ) -> Result<Self, HttpError> {
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        Self::start_on(config, engine, events, None).await
+    }
 
-        // Create TCP listener
-        let listener =
-            TcpListener::bind(config.socket_addr())
+    /// Prepare a replacement without releasing a live socket on invalid TLS or bind failure.
+    pub async fn replace(
+        &self,
+        config: ServerConfig,
+        engine: Arc<RwLock<Engine>>,
+        events: Option<mpsc::Sender<RuntimeEvent>>,
+        reuse_address: bool,
+    ) -> Result<Self, HttpError> {
+        let server = Self::start_on(
+            config,
+            engine,
+            events,
+            reuse_address.then_some(&self.listener),
+        )
+        .await?;
+        self.replaced
+            .store(true, std::sync::atomic::Ordering::Release);
+        Ok(server)
+    }
+
+    async fn start_on(
+        config: ServerConfig,
+        engine: Arc<RwLock<Engine>>,
+        events: Option<mpsc::Sender<RuntimeEvent>>,
+        existing: Option<&std::net::TcpListener>,
+    ) -> Result<Self, HttpError> {
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let bind_error = |source| HttpError::BindError {
+            host: config.host.clone(),
+            port: config.port,
+            source,
+        };
+        let socket = match existing {
+            Some(socket) => socket.try_clone().map_err(bind_error)?,
+            None => TcpListener::bind((config.host.as_str(), config.port))
                 .await
-                .map_err(|e| HttpError::BindError {
-                    host: config.host.clone(),
-                    port: config.port,
-                    source: e,
-                })?;
+                .map_err(bind_error)?
+                .into_std()
+                .map_err(bind_error)?,
+        };
+        let listener =
+            TcpListener::from_std(socket.try_clone().map_err(bind_error)?).map_err(bind_error)?;
+        let replaced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let retiring = replaced.clone();
 
         let addr = listener.local_addr().map_err(|e| HttpError::BindError {
             host: config.host.clone(),
@@ -234,21 +272,20 @@ impl HttpServer {
                 }
                 // Plain HTTP: serve via axum.
                 None => {
-                    let server = axum::serve(listener, app);
-
-                    tokio::select! {
-                        result = server => {
-                            if let Err(e) = result {
-                                error!("server error: {}", e);
-                            }
-                        }
-                        _ = &mut shutdown_rx => {
-                            info!("server shutdown signal received");
-                        }
+                    if let Err(e) = axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = shutdown_rx.await;
+                        })
+                        .await
+                    {
+                        error!("server error: {}", e);
                     }
                 }
             }
 
+            if retiring.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             // Emit ServerStopped event
             if let Some(tx) = events_for_shutdown {
                 let _ = tx.send(RuntimeEvent::ServerStopped).await;
@@ -257,6 +294,8 @@ impl HttpServer {
 
         Ok(Self {
             addr,
+            listener: socket,
+            replaced,
             shutdown_tx,
             _join_handle: join_handle,
         })
@@ -291,38 +330,28 @@ async fn handle_route(
     axum::extract::State(state): axum::extract::State<AppState>,
     request: Request,
 ) -> Response {
-    let engine = state.engine.clone();
-    let max_body_bytes = state.config.max_body_bytes;
-    let events_tx = state.events_tx.clone();
-    let start_time = Instant::now();
-
-    // Generate request ID and extract summary info for event
+    let engine = state.engine.read().await.clone();
+    let start = Instant::now();
     let request_id = gen_request_id();
-    let method = request.method().to_string();
-    let path = request.uri().path().to_string();
-    let headers = request.headers().clone();
-
-    // Convert headers to Vec for event emission
-    let headers_vec: Vec<(String, String)> = headers
-        .iter()
-        .map(|(name, value)| {
-            (
-                name.as_str().to_lowercase(),
-                value.to_str().unwrap_or_default().to_string(),
-            )
-        })
-        .collect();
-
-    // Emit RequestStarted event (body will be added after reading)
-    if let Some(ref tx) = events_tx {
-        let summary = RequestSummary {
-            method: method.clone(),
-            path: path.clone(),
-            headers: headers_vec.clone(),
-            body: Vec::new(), // Will be filled in after reading body
-            rule_id: None,    // Will be filled in after decision
-            upstream_url: None,
-        };
+    let mut summary = RequestSummary {
+        method: request.method().to_string(),
+        path: request.uri().path().into(),
+        headers: event_headers(request.headers()),
+        body: Vec::new(),
+        rule_id: None,
+        upstream_url: None,
+    };
+    let result = handle_snapshot(request, &engine, state.config.max_body_bytes).await;
+    if let Ok((decision, data)) = &result {
+        summary.body = data.body.to_bytes();
+        summary.body.truncate(32768);
+        summary.rule_id = decision.route_id().map(str::to_owned);
+        if let Decision::Forward { plan, .. } = decision {
+            summary.upstream_url = Some(plan.url.clone());
+        }
+    }
+    let route_id = summary.rule_id.clone();
+    if let Some(tx) = &state.events_tx {
         let _ = tx
             .send(RuntimeEvent::RequestStarted {
                 request_id: request_id.clone(),
@@ -330,114 +359,79 @@ async fn handle_route(
             })
             .await;
     }
-
-    match handle_request(request, engine, max_body_bytes).await {
-        Ok((decision, request_data)) => {
-            debug!("handler returned decision");
-
-            // Snapshot the decision type before consuming the decision
-            let decision_type = match &decision {
+    let (decision_type, response) = match result {
+        Err(e) => (DecisionType::Reject, Err(e)),
+        Ok((decision, _)) => {
+            let kind = match &decision {
                 Decision::Mock { .. } => DecisionType::Mock,
-                Decision::Forward { .. } => DecisionType::Forward,
                 Decision::Reject { .. } => DecisionType::Reject,
+                Decision::Forward { .. } => DecisionType::Forward,
             };
-
-            // Build the response based on the decision
-            let build_result = build_decision_response(
-                &state,
-                decision,
-                request_data,
-                state.config.max_response_bytes,
+            (
+                kind,
+                build_decision_response(&state, &engine, decision).await,
             )
+        }
+    };
+    let response = response.unwrap_or_else(build_error_response);
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    info!(%request_id, route_id = route_id.as_deref(), status = response.status().as_u16(), elapsed_ms, "request completed");
+    if let Some(tx) = &state.events_tx {
+        // All response builders return a single buffered body before compression.
+        let (parts, body) = response.into_parts();
+        let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(b) => b,
+            Err(_) => return build_error_response(HttpError::BodyReadError),
+        };
+        let result = RequestResult {
+            status: parts.status.as_u16(),
+            headers: event_headers(&parts.headers),
+            body: bytes[..bytes.len().min(32768)].to_vec(),
+            elapsed_ms,
+            decision_type,
+        };
+        let _ = tx
+            .send(RuntimeEvent::RequestCompleted { request_id, result })
             .await;
-
-            let response = match build_result {
-                Ok(r) => r,
-                Err(e) => build_error_response(e),
-            };
-
-            // Emit RequestCompleted event
-            if let Some(ref tx) = events_tx {
-                let result = RequestResult {
-                    status: response.status().as_u16(),
-                    headers: Vec::new(),
-                    body: Vec::new(),
-                    elapsed_ms: start_time.elapsed().as_millis() as u64,
-                    decision_type,
-                };
-                let _ = tx
-                    .send(RuntimeEvent::RequestCompleted { request_id, result })
-                    .await;
-            }
-
-            response
-        }
-        Err(e) => {
-            error!("request handling error: {:?} - {}", e, e);
-
-            // Emit RequestFailed event
-            if let Some(ref tx) = events_tx {
-                let _ = tx
-                    .send(RuntimeEvent::RequestFailed {
-                        request_id,
-                        message: e.to_string(),
-                    })
-                    .await;
-            }
-
-            build_error_response(e)
-        }
+        return Response::from_parts(parts, Body::from(bytes));
     }
+    response
 }
 
-/// Builds the response for a `Decision` produced by `handle_request`.
-///
-/// `Forward` decisions execute the upstream HTTP call via `UpstreamClient::send`.
-/// `Mock` and `Reject` decisions are rendered locally.
+fn event_headers(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let value = match name.as_str() {
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie" => "****",
+                _ => value.to_str().unwrap_or_default(),
+            };
+            (name.to_string(), value.into())
+        })
+        .collect()
+}
+
 async fn build_decision_response(
     state: &AppState,
+    engine: &Engine,
     decision: Decision,
-    request_data: mock_core::RequestData,
-    max_response_bytes: usize,
 ) -> Result<Response, HttpError> {
-    match decision {
-        Decision::Mock { response, .. } => build_mock_response(response).await,
-        Decision::Reject { response, .. } => build_reject_response(response).await,
-        Decision::Forward { plan, .. } => {
-            let engine = state.engine.read().await;
-            match state.client.send(plan, request_data, &engine).await {
-                Ok(response_data) => {
-                    let size = response_data.body.size_bytes();
-                    if size > max_response_bytes {
-                        return Err(HttpError::ResponseTooLarge {
-                            size,
-                            limit: max_response_bytes,
-                        });
-                    }
-                    build_mock_response(response_data).await
-                }
-                Err(upstream_err) => {
-                    let http_err: HttpError = upstream_err.into();
-                    let reason = match &http_err {
-                        HttpError::UpstreamFailed { reason } => reason.clone(),
-                        _ => "unknown upstream error".to_string(),
-                    };
-                    error!("upstream call failed: {}", reason);
-                    Ok(Response::builder()
-                        .status(axum::http::StatusCode::BAD_GATEWAY)
-                        .body(Body::from(format!("upstream error: {}", reason)))
-                        .expect("failed to build 502 response"))
-                }
-            }
-        }
+    let limit = state.config.max_response_bytes;
+    let response = match decision {
+        Decision::Mock { response, .. } | Decision::Reject { response, .. } => response,
+        Decision::Forward { plan, .. } => state.client.send_limited(plan, engine, limit).await?,
+    };
+    let size = response.body.size_bytes();
+    if size > limit {
+        return Err(HttpError::ResponseTooLarge { size, limit });
     }
+    build_mock_response(response).await
 }
 
-/// Builds a generic error response for an `HttpError`.
 fn build_error_response(e: HttpError) -> Response {
     let status = match &e {
         HttpError::BodyTooLarge { .. } => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-        HttpError::ResponseTooLarge { .. } => axum::http::StatusCode::BAD_GATEWAY,
+        HttpError::ResponseTooLarge { .. } => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
         HttpError::UpstreamFailed { .. } => axum::http::StatusCode::BAD_GATEWAY,
         _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
     };
@@ -450,7 +444,7 @@ fn build_error_response(e: HttpError) -> Response {
         }
         HttpError::ResponseTooLarge { size, limit } => {
             format!(
-                "Upstream response too large: {} bytes exceeds limit of {} bytes",
+                "Response too large: {} bytes exceeds limit of {} bytes",
                 size, limit
             )
         }
@@ -470,15 +464,9 @@ fn gen_request_id() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let random: u64 = rand_simple();
-    format!("{:x}-{:x}", timestamp, random)
-}
-
-/// Simple pseudo-random number generator (for request IDs).
-fn rand_simple() -> u64 {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    RandomState::new().build_hasher().finish()
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{timestamp:x}-{sequence:x}")
 }
 
 /// Runs the HTTP server with graceful shutdown handling.

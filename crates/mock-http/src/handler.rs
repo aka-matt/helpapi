@@ -32,6 +32,15 @@ pub async fn handle_request(
     engine: Arc<tokio::sync::RwLock<Engine>>,
     max_body_bytes: usize,
 ) -> Result<(Decision, RequestData), HttpError> {
+    let snapshot = engine.read().await.clone();
+    handle_snapshot(request, &snapshot, max_body_bytes).await
+}
+
+pub(crate) async fn handle_snapshot(
+    request: Request,
+    engine: &Engine,
+    max_body_bytes: usize,
+) -> Result<(Decision, RequestData), HttpError> {
     let start_time = std::time::Instant::now();
 
     // Extract request components
@@ -39,10 +48,19 @@ pub async fn handle_request(
     let uri = request.uri().clone();
     let headers = request.headers().clone();
 
-    debug!(%method, %uri, "handling request");
+    debug!(%method, "handling request");
 
     // Read and validate body
-    let body = read_body(request.into_body(), max_body_bytes).await?;
+    let mime = headers
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let body = read_typed_body(request.into_body(), max_body_bytes, &mime).await?;
     let elapsed = start_time.elapsed();
 
     debug!(
@@ -54,16 +72,15 @@ pub async fn handle_request(
     // Convert to RequestData
     let request_data = convert_request(method.clone(), uri.clone(), headers.clone(), body)?;
 
-    // Call engine decision (acquire read lock for the duration of decision)
+    // Use the same snapshot for request and response transforms.
     let decision = {
-        let engine_guard = engine.read().await;
-        engine_guard.decide(request_data.clone()).map_err(|e| {
+        engine.decide(request_data.clone()).map_err(|e| {
             error!("engine.decide() failed: {}", e);
             HttpError::ServerStopped(e.to_string())
         })?
     };
 
-    debug!(?decision, "engine decision made");
+    debug!(route_id = decision.route_id(), "engine decision made");
     debug!(
         decision_ms = start_time.elapsed().as_millis() as u64,
         "decision produced"
@@ -73,7 +90,15 @@ pub async fn handle_request(
 }
 
 /// Reads the request body, enforcing the size limit.
+#[cfg(test)]
 async fn read_body(body: Body, max_body_bytes: usize) -> Result<BodyData, HttpError> {
+    read_typed_body(body, max_body_bytes, "").await
+}
+async fn read_typed_body(
+    body: Body,
+    max_body_bytes: usize,
+    mime: &str,
+) -> Result<BodyData, HttpError> {
     // For empty body, return early
     if body.is_end_stream() {
         return Ok(BodyData::Empty);
@@ -95,8 +120,7 @@ async fn read_body(body: Body, max_body_bytes: usize) -> Result<BodyData, HttpEr
             Ok(Some(frame)) => frame,
             Ok(None) => break, // End of stream
             Err(_) => {
-                // Timeout, return what we have
-                break;
+                return Err(HttpError::BodyReadError);
             }
         };
 
@@ -121,6 +145,10 @@ async fn read_body(body: Body, max_body_bytes: usize) -> Result<BodyData, HttpEr
     // Convert bytes to BodyData
     if accumulated.is_empty() {
         Ok(BodyData::Empty)
+    } else if mime == "application/octet-stream" {
+        Ok(BodyData::Binary(accumulated))
+    } else if mime.starts_with("text/") {
+        Ok(BodyData::Text(String::from_utf8(accumulated)?))
     } else if let Ok(text) = String::from_utf8(accumulated.clone()) {
         // Try to parse as JSON first
         if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&accumulated) {
@@ -315,7 +343,7 @@ mod tests {
     async fn test_handle_route_forward_returns_upstream_response_or_502() {
         // Spin a tiny upstream
         let upstream = axum::Router::new().route(
-            "/",
+            "/proxy",
             axum::routing::any(|| async {
                 axum::http::Response::builder()
                     .status(200)

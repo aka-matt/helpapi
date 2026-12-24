@@ -1,38 +1,28 @@
 # helpapi-mock-wasm
 
-WASM bindings for the HelpAPI mock engine. Use this package to run a mock API server directly in browser or Node.js environments.
-
-## Installation
+The host handles HTTP. The module evaluates requests and transforms responses.
+Build one target from this directory. Each build replaces `pkg/`.
 
 ```bash
-npm install helpapi-mock-wasm
+wasm-pack build --target nodejs
+node smoke.cjs
 ```
 
-## Usage
+Use `require('./pkg/mock_wasm.js')` for Node.js. For browser usage, run
+`wasm-pack build --target web` and serve the directory over HTTP.
 
 ```javascript
-import init, { WasmMockEngine, validate_config } from 'helpapi-mock-wasm';
-
-// Initialize the WASM module
+import init, { WasmMockEngine } from './pkg/mock_wasm.js';
 await init();
-
-// Validate a configuration
-const validationResult = validate_config(configJson);
-if (!JSON.parse(validationResult).ok) {
-  console.error('Invalid config');
-}
-
-// Create an engine
-const engine = new WasmMockEngine(configJson);
-
-// Make a decision
-const decision = engine.decide(requestJson);
-console.log(JSON.parse(decision));
-
-// Transform a response
-const transformed = engine.transform_response(contextJson, responseJson);
-console.log(JSON.parse(transformed));
+const config = JSON.stringify({version: 1, server: {}, routes: []});
+const engine = new WasmMockEngine(config);
+console.log(engine.decide(JSON.stringify({
+  method: 'GET', path: '/', headers: [], query: [], body: 'empty'
+})));
+engine.free();
 ```
+
+For bundlers, run `wasm-pack build --target bundler` and use named exports directly.
 
 ## API
 
@@ -65,8 +55,8 @@ Transforms an upstream response using the response transforms from the matched r
     {
       "id": "get-user",
       "priority": 100,
-      "match": { "method": "GET", "path": "/users/:id" },
-      "action": { "type": "mock", "response": { "status": 200, "json": { "id": 1 } } }
+      "match_rule": { "method": "GET", "path": "/users/:id" },
+      "action": { "type": "mock", "response": { "status": 200, "json_body": { "id": 1 } } }
     }
   ]
 }

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use mock_core::{BodyData, ForwardPlan, RequestData, ResponseData};
 use reqwest::Client;
-use tracing::{debug, warn};
+use tracing::debug;
 
 use crate::error::UpstreamError;
 
@@ -39,21 +39,24 @@ impl UpstreamClient {
 
     /// Sends a ForwardPlan to the upstream service.
     ///
-    /// First transforms the request using the engine's transform_request,
-    /// then sends it upstream, and finally transforms the response.
+    /// Plans returned by Engine::decide already contain the transformed request.
     pub async fn send(
         &self,
         plan: ForwardPlan,
-        request: RequestData,
+        _request: RequestData,
         engine: &mock_core::Engine,
     ) -> Result<ResponseData, UpstreamError> {
-        debug!(url = %plan.url, method = %plan.method, "forwarding request to upstream");
+        self.send_limited(plan, engine, crate::server::DEFAULT_MAX_RESPONSE_BYTES)
+            .await
+    }
 
-        // Transform request before forwarding
-        let transformed_request = engine.transform_request(request, &plan).map_err(|e| {
-            UpstreamError::InvalidResponse(format!("request transform failed: {}", e))
-        })?;
-
+    pub(crate) async fn send_limited(
+        &self,
+        plan: ForwardPlan,
+        engine: &mock_core::Engine,
+        limit: usize,
+    ) -> Result<ResponseData, UpstreamError> {
+        debug!(method = %plan.method, "forwarding request to upstream");
         // Build the upstream request
         let mut req_builder = self.client.request(
             reqwest::Method::from_bytes(plan.method.as_bytes()).unwrap_or(reqwest::Method::GET),
@@ -61,7 +64,7 @@ impl UpstreamClient {
         );
 
         // Add headers (filtering out hop-by-hop headers)
-        for (name, value) in &transformed_request.headers {
+        for (name, value) in &plan.headers {
             let name_lower = name.to_lowercase();
             // Skip hop-by-hop headers
             if !is_hop_by_hop_header(&name_lower) {
@@ -70,7 +73,7 @@ impl UpstreamClient {
         }
 
         // Add body
-        match &transformed_request.body {
+        match &plan.body {
             BodyData::Empty => {}
             BodyData::Text(s) => {
                 req_builder = req_builder.body(s.clone());
@@ -85,7 +88,7 @@ impl UpstreamClient {
 
         // Apply timeout from plan
         let timeout_ms = plan.timeout_ms.unwrap_or(30000);
-        let response = req_builder
+        let mut response = req_builder
             .timeout(Duration::from_millis(timeout_ms))
             .send()
             .await
@@ -113,24 +116,18 @@ impl UpstreamClient {
             })
             .collect();
 
-        if !status.is_success() {
-            let reason = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "Unknown error".to_string());
-            warn!(status = %status, "upstream returned error status");
-            return Err(UpstreamError::UpstreamStatus {
-                status: status.as_u16(),
-                reason,
-            });
-        }
-
-        // Read response body
-        let body_bytes = response
-            .bytes()
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
             .await
-            .map_err(UpstreamError::ConnectionError)?;
-
+            .map_err(UpstreamError::ConnectionError)?
+        {
+            let size = body_bytes.len().saturating_add(chunk.len());
+            if size > limit {
+                return Err(UpstreamError::TooLarge { size, limit });
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
         // Parse response body
         let body = if body_bytes.is_empty() {
             BodyData::Empty
@@ -151,7 +148,9 @@ impl UpstreamClient {
 
         debug!(status = %status, "upstream response received");
 
-        Ok(response_data)
+        engine
+            .transform_upstream_response(&plan.context, response_data)
+            .map_err(|e| UpstreamError::InvalidResponse(e.to_string()))
     }
 
     /// Sends a simple GET request to the specified URL.
@@ -203,6 +202,7 @@ fn is_hop_by_hop_header(name: &str) -> bool {
             | "trailers"
             | "transfer-encoding"
             | "upgrade"
+            | "content-length"
             | "host"
     )
 }

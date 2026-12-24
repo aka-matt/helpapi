@@ -84,6 +84,7 @@ mod tests {
                         headers: HashMap::new(),
                         json_body: Some(serde_json::json!({"ok": true})),
                         text_body: None,
+                        binary_body: None,
                         delay_ms: None,
                     },
                 },

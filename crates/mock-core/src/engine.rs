@@ -10,7 +10,6 @@
 //! ```
 
 use std::collections::HashMap;
-use std::time::Instant;
 
 use crate::decision::Decision;
 use crate::error::EngineError;
@@ -66,40 +65,20 @@ pub enum CompiledAction {
 }
 
 /// The mock engine — compiles config into sorted rules and evaluates requests.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Engine {
     /// Rules sorted by priority (highest first), then by declaration order.
-    rules: Vec<CompiledRule>,
+    rules: std::sync::Arc<[CompiledRule]>,
     /// Default settings applied to all routes.
     defaults: EngineDefaults,
     /// Action to take when no route matches.
-    unmatched: Option<EngineUnmatched>,
+    unmatched: Option<std::sync::Arc<CompiledRule>>,
 }
 
 /// Default settings extracted from config.
 #[derive(Debug, Clone)]
 struct EngineDefaults {
     upstream_timeout_ms: u64,
-}
-
-/// Unmatched config extracted from config.
-#[derive(Debug, Clone)]
-struct EngineUnmatched {
-    action: EngineUnmatchedAction,
-}
-
-/// Unmatched action (simplified from config Action).
-#[derive(Debug, Clone)]
-enum EngineUnmatchedAction {
-    Mock {
-        status: u16,
-        body: crate::BodyData,
-        headers: Vec<(String, String)>,
-        delay_ms: u64,
-    },
-    Forward {
-        upstream: String,
-    },
 }
 
 impl Engine {
@@ -134,7 +113,7 @@ impl Engine {
                 .into_iter()
                 .collect();
 
-            let compiled = compile_rule(route, idx).map_err(|e| EngineError::CompileError(e))?;
+            let compiled = compile_rule(route, idx).map_err(EngineError::CompileError)?;
             rules.push(compiled);
         }
 
@@ -152,12 +131,26 @@ impl Engine {
         let defaults = parse_defaults(&config);
 
         // Parse unmatched
-        let unmatched = parse_unmatched(&config).map_err(EngineError::CompileError)?;
+        let unmatched = config
+            .get("unmatched")
+            .filter(|v| !v.is_null())
+            .map(|u| {
+                let rule =
+                    serde_json::json!({"id":"__unmatched__","match_rule":{},"action":u["action"]});
+                compile_rule(rule.as_object().unwrap().clone(), rules.len())
+                    .map_err(EngineError::CompileError)
+            })
+            .transpose()?;
+        if rules.iter().any(|r| r.id == "__unmatched__") {
+            return Err(EngineError::CompileError(
+                "reserved route id __unmatched__".into(),
+            ));
+        }
 
         Ok(Self {
-            rules,
+            rules: rules.into(),
             defaults,
-            unmatched,
+            unmatched: unmatched.map(std::sync::Arc::new),
         })
     }
 
@@ -180,31 +173,36 @@ impl Engine {
     /// Engine (same compiled config). Priority ordering is stable and
     /// declaration-order is used as a tie-breaker.
     pub fn decide(&self, request: RequestData) -> Result<Decision, EngineError> {
-        let start = Instant::now();
-
-        // Try each rule in priority order
-        for rule in &self.rules {
-            let result = self.try_rule(rule, &request);
-
-            if result.matched {
-                let elapsed_us = start.elapsed().as_micros() as u64;
-                let mut metadata = result.metadata;
-                metadata.elapsed_us = elapsed_us;
-                return Ok(result.decision.unwrap_or_else(|| {
-                    // Rule matched but produced no decision — shouldn't happen with valid config
-                    Decision::Reject {
-                        response: ResponseData::new(500).with_body(crate::BodyData::Text(
-                            "Internal: rule matched but no action".to_string(),
-                        )),
-                        metadata,
-                    }
-                }));
+        for rule in self.rules.iter().chain(self.unmatched.as_deref()) {
+            let Some(mut decision) = self.try_rule(rule, &request) else {
+                continue;
+            };
+            if let Decision::Forward { plan, .. } = &mut decision {
+                let transformed = self.transform_request(request, plan)?;
+                let mut url = url::Url::parse(&plan.url)
+                    .map_err(|e| EngineError::CompileError(e.to_string()))?;
+                url.set_path(&format!(
+                    "{}/{}",
+                    url.path().trim_end_matches('/'),
+                    transformed
+                        .path
+                        .strip_prefix('/')
+                        .unwrap_or(&transformed.path)
+                ));
+                if !transformed.query.is_empty() {
+                    url.query_pairs_mut().extend_pairs(&transformed.query);
+                }
+                plan.url = url.into();
+                plan.headers = transformed.headers;
+                plan.body = transformed.body;
             }
+            return Ok(decision);
         }
-
-        // No rule matched — handle unmatched
-        let elapsed_us = start.elapsed().as_micros() as u64;
-        self.handle_unmatched(request, elapsed_us)
+        Ok(Decision::Reject {
+            response: ResponseData::new(404)
+                .with_body(crate::BodyData::Text("No route matched".into())),
+            metadata: DecisionMetadata::new(),
+        })
     }
 
     /// Transforms an upstream response using the response transforms from
@@ -222,6 +220,7 @@ impl Engine {
         let rule = self
             .rules
             .iter()
+            .chain(self.unmatched.as_deref())
             .find(|r| r.id == context.route_id)
             .ok_or_else(|| {
                 EngineError::MatchError(format!("unknown route_id: {}", context.route_id))
@@ -256,6 +255,7 @@ impl Engine {
         let rule = self
             .rules
             .iter()
+            .chain(self.unmatched.as_deref())
             .find(|r| r.id == plan.context.route_id)
             .ok_or_else(|| {
                 EngineError::MatchError(format!("unknown route_id: {}", plan.context.route_id))
@@ -273,16 +273,9 @@ impl Engine {
 
 // --- Internal helpers ---
 
-/// Result of trying a single rule against a request.
-struct TryRuleResult {
-    matched: bool,
-    decision: Option<Decision>,
-    metadata: DecisionMetadata,
-}
-
 impl Engine {
     /// Attempts to match a request against a single rule.
-    fn try_rule(&self, rule: &CompiledRule, request: &RequestData) -> TryRuleResult {
+    fn try_rule(&self, rule: &CompiledRule, request: &RequestData) -> Option<Decision> {
         let mut metadata = DecisionMetadata::new();
         metadata.route_id = Some(rule.id.clone());
         let mut all_params: HashMap<String, String> = HashMap::new();
@@ -291,11 +284,7 @@ impl Engine {
         for matcher in &rule.matchers {
             let result = matcher.match_request(request);
             if !result.matches {
-                return TryRuleResult {
-                    matched: false,
-                    decision: None,
-                    metadata,
-                };
+                return None;
             }
             metadata
                 .matcher_results
@@ -305,79 +294,40 @@ impl Engine {
 
         // All matchers passed — build MatchedRequestContext
         let mut ctx = MatchedRequestContext::new(&rule.id);
+        ctx.matched_rules = metadata.matcher_results.clone();
         for (k, v) in all_params.clone() {
             ctx = ctx.with_path_param(&k, &v);
         }
 
         // Build the decision from the action
-        let decision = match &rule.action {
+        match &rule.action {
             CompiledAction::Mock { response } => {
                 let mut response = response.clone();
                 response.path_params = all_params.clone();
-                Some(Decision::Mock {
-                    response,
-                    metadata: metadata.clone(),
-                })
+                let render = |s: &mut String| {
+                    *s = crate::transform::TemplateSubst::new(s).substitute(&all_params)
+                };
+                for (_, value) in &mut response.headers {
+                    render(value);
+                }
+                match &mut response.body {
+                    crate::BodyData::Text(s) => render(s),
+                    crate::BodyData::Json(value) => render_json(value, &render),
+                    _ => {}
+                }
+                Some(Decision::Mock { response, metadata })
             }
             CompiledAction::Forward { upstream } => {
+                metadata.transforms_applied = rule
+                    .request_transforms
+                    .iter()
+                    .map(|t| t.name().to_owned())
+                    .collect();
                 let plan = ForwardPlan::new(upstream, &request.method)
-                    .with_headers(request.headers.clone())
-                    .with_body(request.body.clone())
                     .with_context(ctx)
                     .with_timeout(self.defaults.upstream_timeout_ms);
 
-                Some(Decision::Forward {
-                    plan,
-                    metadata: metadata.clone(),
-                })
-            }
-        };
-
-        TryRuleResult {
-            matched: true,
-            decision,
-            metadata,
-        }
-    }
-
-    /// Handles the case when no rule matched.
-    fn handle_unmatched(
-        &self,
-        request: RequestData,
-        elapsed_us: u64,
-    ) -> Result<Decision, EngineError> {
-        let mut metadata = DecisionMetadata::new();
-        metadata.elapsed_us = elapsed_us;
-
-        match &self.unmatched {
-            Some(unmatched) => match &unmatched.action {
-                EngineUnmatchedAction::Mock {
-                    status,
-                    body,
-                    headers,
-                    delay_ms,
-                } => {
-                    let mut response = ResponseData::new(*status)
-                        .with_headers(headers.clone())
-                        .with_body(body.clone())
-                        .with_delay(*delay_ms);
-                    response.path_params = HashMap::new();
-                    Ok(Decision::Mock { response, metadata })
-                }
-                EngineUnmatchedAction::Forward { upstream } => {
-                    let plan = ForwardPlan::new(upstream, &request.method)
-                        .with_headers(request.headers.clone())
-                        .with_body(request.body.clone())
-                        .with_context(MatchedRequestContext::new("__unmatched__"))
-                        .with_timeout(self.defaults.upstream_timeout_ms);
-                    Ok(Decision::Forward { plan, metadata })
-                }
-            },
-            None => {
-                // Default: return 404 Reject
-                let response = ResponseData::new(404)
-                    .with_body(crate::BodyData::Text("No route matched".to_string()));
-                Ok(Decision::Reject { response, metadata })
+                Some(Decision::Forward { plan, metadata })
             }
         }
     }
@@ -395,49 +345,13 @@ fn parse_defaults(config: &serde_json::Value) -> EngineDefaults {
     }
 }
 
-fn parse_unmatched(config: &serde_json::Value) -> Result<Option<EngineUnmatched>, String> {
-    let unmatched_val = match config.get("unmatched") {
-        Some(v) => v,
-        None => return Ok(None),
-    };
-
-    let action_val = unmatched_val
-        .get("action")
-        .ok_or("unmatched: missing 'action' field")?;
-
-    let action = parse_action(action_val)?;
-
-    Ok(Some(EngineUnmatched { action }))
-}
-
-fn parse_action(action_val: &serde_json::Value) -> Result<EngineUnmatchedAction, String> {
-    let type_str = action_val
-        .get("type")
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .ok_or("action: missing 'type' field")?;
-
-    match type_str.as_str() {
-        "mock" => {
-            let response_val = action_val
-                .get("response")
-                .ok_or("mock action: missing 'response' field")?;
-            let (status, body, headers, delay_ms) = parse_response(response_val)?;
-            Ok(EngineUnmatchedAction::Mock {
-                status,
-                body,
-                headers,
-                delay_ms,
-            })
-        }
-        "forward" => {
-            let upstream = action_val
-                .get("upstream")
-                .and_then(|v| v.as_str().map(|s| s.to_string()))
-                .ok_or("forward action: missing 'upstream' field")?
-                .to_string();
-            Ok(EngineUnmatchedAction::Forward { upstream })
-        }
-        _ => Err(format!("unknown action type: {}", type_str)),
+fn render_json(v: &mut serde_json::Value, render: &impl Fn(&mut String)) {
+    use serde_json::Value::*;
+    match v {
+        String(s) => render(s),
+        Array(a) => a.iter_mut().for_each(|v| render_json(v, render)),
+        Object(o) => o.values_mut().for_each(|v| render_json(v, render)),
+        _ => {}
     }
 }
 
@@ -546,6 +460,11 @@ fn compile_match_rule(rule_val: &serde_json::Value) -> Result<Vec<Box<dyn Matche
         }
     }
 
+    if let Some(body) = rule.get("body").filter(|v| !v.is_null()) {
+        matchers.push(Box::new(crate::matcher::BodyMatcher(
+            serde_json::from_value(body.clone()).map_err(|e| e.to_string())?,
+        )));
+    }
     // Wrap in composite (AND) logic if multiple matchers exist
     if matchers.len() > 1 {
         let composite = CompositeMatcher::from_matchers(matchers);
@@ -558,9 +477,10 @@ fn compile_match_rule(rule_val: &serde_json::Value) -> Result<Vec<Box<dyn Matche
     Ok(matchers)
 }
 
+type TransformChain = Vec<Box<dyn Transform>>;
 fn compile_transforms(
     action_val: &serde_json::Value,
-) -> Result<(Vec<Box<dyn Transform>>, Vec<Box<dyn Transform>>), String> {
+) -> Result<(TransformChain, TransformChain), String> {
     let type_str = action_val
         .get("type")
         .and_then(|v| v.as_str())
@@ -618,9 +538,8 @@ fn compile_action(action_val: &serde_json::Value) -> Result<CompiledAction, Stri
     }
 }
 
-fn parse_response(
-    response_val: &serde_json::Value,
-) -> Result<(u16, crate::BodyData, Vec<(String, String)>, u64), String> {
+type ParsedResponse = (u16, crate::BodyData, Vec<(String, String)>, u64);
+fn parse_response(response_val: &serde_json::Value) -> Result<ParsedResponse, String> {
     let response = response_val
         .as_object()
         .ok_or("response: must be an object")?;
@@ -653,7 +572,12 @@ fn parse_response(
         (_, Some(v)) if !v.is_null() => {
             crate::BodyData::Text(v.as_str().unwrap_or_default().to_string())
         }
-        _ => crate::BodyData::Empty,
+        _ => match response.get("binary_body").filter(|v| !v.is_null()) {
+            Some(v) => crate::BodyData::Binary(
+                crate::transform::spec::decode_binary(v.clone()).map_err(|e| e.to_string())?,
+            ),
+            None => crate::BodyData::Empty,
+        },
     };
 
     Ok((status, body, headers, delay_ms))
@@ -831,7 +755,7 @@ mod tests {
 
         assert!(matches!(decision, Decision::Forward { .. }));
         if let Decision::Forward { plan, .. } = &decision {
-            assert_eq!(plan.url, "https://api.example.com");
+            assert_eq!(plan.url, "https://api.example.com/api/users");
             assert_eq!(plan.method, "POST");
         }
     }
@@ -954,7 +878,7 @@ mod tests {
         let decision = engine.decide(request).unwrap();
 
         assert!(
-            matches!(decision, Decision::Forward { plan, .. } if plan.url == "https://fallback.example.com")
+            matches!(decision, Decision::Forward { plan, .. } if plan.url == "https://fallback.example.com/nonexistent")
         );
     }
 

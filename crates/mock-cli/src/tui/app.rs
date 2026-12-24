@@ -58,6 +58,8 @@ impl App {
         let mut event_receiver = {
             let runtime = self.runtime.read().await;
             state.runtime_status = runtime.status();
+            state.server_address = runtime.local_addr().map(|addr| addr.to_string());
+            state.rule_count = runtime.rule_count().await;
             runtime.subscribe()
         };
 

@@ -67,3 +67,7 @@ jobs:
           curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
       - name: wasm-pack test --node crates/mock-wasm
         run: wasm-pack test --node crates/mock-wasm
+      - name: Check Node.js bindings
+        run: |
+          wasm-pack build crates/mock-wasm --target nodejs
+          node crates/mock-wasm/smoke.cjs

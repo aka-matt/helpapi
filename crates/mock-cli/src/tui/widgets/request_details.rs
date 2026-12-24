@@ -45,29 +45,27 @@ impl RequestDetails {
             }
         };
 
-        let mut lines: Vec<Line> = Vec::new();
-
-        // Request section header
-        lines.push(Line::from(vec![Span::styled(
-            "─── Request ───",
-            Style::default().fg(Color::Yellow),
-        )]));
-
-        // Method and path
-        lines.push(Line::from(vec![
-            Span::styled("Method: ", Style::default().fg(Color::Cyan)),
-            Span::raw(&selected.method),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Path: ", Style::default().fg(Color::Cyan)),
-            Span::raw(&selected.path),
-        ]));
-
-        // Request headers
-        lines.push(Line::from(vec![Span::styled(
-            "Headers:",
-            Style::default().fg(Color::Cyan),
-        )]));
+        let mut lines: Vec<Line> = vec![
+            // Request section header
+            Line::from(vec![Span::styled(
+                "─── Request ───",
+                Style::default().fg(Color::Yellow),
+            )]),
+            // Method and path
+            Line::from(vec![
+                Span::styled("Method: ", Style::default().fg(Color::Cyan)),
+                Span::raw(&selected.method),
+            ]),
+            Line::from(vec![
+                Span::styled("Path: ", Style::default().fg(Color::Cyan)),
+                Span::raw(&selected.path),
+            ]),
+            // Request headers
+            Line::from(vec![Span::styled(
+                "Headers:",
+                Style::default().fg(Color::Cyan),
+            )]),
+        ];
         let masked_req_headers = mask_sensitive_headers(&selected.request_headers);
         for (key, value) in &masked_req_headers {
             lines.push(Line::from(vec![
@@ -140,6 +138,9 @@ impl RequestDetails {
             Span::raw(&selected.request_id),
         ]));
 
+        if let Some(url) = &selected.upstream_url {
+            lines.push(Line::from(format!("Upstream: {url}")));
+        }
         // Response headers
         lines.push(Line::from(vec![Span::styled(
             "Headers:",
@@ -252,10 +253,15 @@ fn decode_body(body: &[u8]) -> String {
 
 /// Truncates a string to max_len, adding "..." if truncated.
 fn truncate_string(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len.saturating_sub(3)])
+        format!(
+            "{}...",
+            s.chars()
+                .take(max_len.saturating_sub(3))
+                .collect::<String>()
+        )
     }
 }
 
@@ -286,6 +292,7 @@ mod tests {
 
     #[test]
     fn test_truncate_string_short() {
+        assert_eq!(truncate_string("你好世界！", 4), "你...");
         assert_eq!(truncate_string("hello", 10), "hello");
     }
 

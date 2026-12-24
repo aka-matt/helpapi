@@ -16,6 +16,7 @@ use crate::error::RuntimeError;
 fn build_server_config(config: &mock_config::Config) -> ServerConfig {
     let server_config = ServerConfig::new(&config.server.host, config.server.port)
         .with_max_body_bytes(config.defaults.max_body_bytes)
+        .with_max_response_bytes(config.defaults.max_body_bytes)
         .with_upstream_timeout_ms(config.defaults.upstream_timeout_ms);
 
     match (
@@ -86,7 +87,8 @@ impl Runtime {
         let config: mock_config::Config = serde_json::from_str(config_json)
             .map_err(|e| RuntimeError::InvalidConfig(format!("invalid JSON: {}", e)))?;
 
-        let issues = mock_config::validate(&config);
+        let mut issues = mock_config::validate(&config);
+        issues.retain(|i| i.severity == mock_config::ValidationSeverity::Error);
         if !issues.is_empty() {
             let messages: Vec<_> = issues
                 .iter()
@@ -179,64 +181,58 @@ impl Runtime {
             )));
         }
 
+        let previous = self.status;
         self.status = RuntimeStatus::Reloading;
-
-        // Parse and validate first — don't touch the engine until we know it's valid
-        let new_config: mock_config::Config = match serde_json::from_str(config_json) {
-            Ok(c) => c,
-            Err(e) => {
-                let msg = format!("invalid JSON: {}", e);
-                let _ = self.events_tx.send(RuntimeEvent::ConfigReloadFailed {
-                    message: msg.clone(),
-                });
-                self.status = RuntimeStatus::Running;
-                return Err(RuntimeError::InvalidConfig(msg));
-            }
-        };
-
-        let issues = mock_config::validate(&new_config);
-        if !issues.is_empty() {
-            let messages: Vec<_> = issues
-                .iter()
-                .map(|i| format!("{}: {} (at {})", i.code, i.message, i.path))
-                .collect();
-            let msg = messages.join("; ");
+        let result = self.apply_reload(config_json).await;
+        self.status = previous;
+        if let Err(e) = &result {
             let _ = self.events_tx.send(RuntimeEvent::ConfigReloadFailed {
-                message: msg.clone(),
+                message: e.to_string(),
             });
-            self.status = RuntimeStatus::Running;
-            return Err(RuntimeError::ValidationError(msg));
         }
+        result
+    }
 
-        // Compile the new engine
-        let new_engine = match Engine::compile(config_json) {
-            Ok(e) => e,
-            Err(e) => {
-                let msg = e.to_string();
-                let _ = self.events_tx.send(RuntimeEvent::ConfigReloadFailed {
-                    message: msg.clone(),
-                });
-                self.status = RuntimeStatus::Running;
-                return Err(RuntimeError::EngineError(msg));
+    async fn apply_reload(&mut self, config_json: &str) -> Result<(), RuntimeError> {
+        let new_config = mock_config::parse_and_validate(config_json)
+            .map_err(|e| RuntimeError::InvalidConfig(e.to_string()))?;
+        let new_engine =
+            Engine::compile(config_json).map_err(|e| RuntimeError::EngineError(e.to_string()))?;
+        let next = build_server_config(&new_config);
+        if let Some(server) = self.server.as_ref().filter(|_| next != self.server_config) {
+            let reuse =
+                next.host == self.server_config.host && next.port == self.server_config.port;
+            let engine = Arc::new(RwLock::new(new_engine));
+            let replacement = server
+                .replace(
+                    next.clone(),
+                    engine.clone(),
+                    Some(self.server_events_tx.clone()),
+                    reuse,
+                )
+                .await
+                .map_err(|e| RuntimeError::ServerError(e.to_string()))?;
+            if let Some(old) = self.server.replace(replacement) {
+                old.shutdown();
             }
-        };
-
-        // Atomically replace the engine
-        let mut engine = self.engine.write().await;
-        *engine = new_engine;
-        drop(engine);
-
-        // Update server config if needed
-        self.server_config = build_server_config(&new_config);
-
+            self.engine = engine;
+        } else {
+            *self.engine.write().await = new_engine;
+        }
+        self.server_config = next;
         let rule_count = new_config.routes.len();
         let _ = self
             .events_tx
             .send(RuntimeEvent::ConfigReloaded { rule_count });
 
-        self.status = RuntimeStatus::Running;
-
         Ok(())
+    }
+
+    pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
+        self.server.as_ref().map(HttpServer::local_addr)
+    }
+    pub async fn rule_count(&self) -> usize {
+        self.engine.read().await.routes().len()
     }
 
     /// Stops the HTTP server and transitions to `Stopped` state.

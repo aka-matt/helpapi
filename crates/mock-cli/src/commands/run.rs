@@ -120,14 +120,17 @@ impl RunCommand {
 
     /// Sets up file watching for auto-reload.
     async fn watch_config(&self, runtime: Arc<RwLock<mock_runtime::Runtime>>) -> Result<()> {
-        let config_path = self.config_path.clone();
+        let config_path = std::path::absolute(&self.config_path)?;
+        let watched = config_path.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
 
         let mut watcher = RecommendedWatcher::new(
             move |res: std::result::Result<notify::Event, notify::Error>| {
                 if let Ok(event) = res {
-                    if event.kind.is_modify() || event.kind.is_create() {
-                        let _ = tx.blocking_send(());
+                    if (event.kind.is_modify() || event.kind.is_create())
+                        && event.paths.contains(&watched)
+                    {
+                        let _ = tx.try_send(());
                     }
                 }
             },
@@ -136,7 +139,10 @@ impl RunCommand {
         .map_err(|e| anyhow::anyhow!("failed to create file watcher: {}", e))?;
 
         watcher
-            .watch(&config_path, RecursiveMode::NonRecursive)
+            .watch(
+                config_path.parent().unwrap_or(&config_path),
+                RecursiveMode::NonRecursive,
+            )
             .map_err(|e| anyhow::anyhow!("failed to watch config file: {}", e))?;
 
         info!(

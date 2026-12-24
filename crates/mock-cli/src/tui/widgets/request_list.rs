@@ -96,8 +96,11 @@ impl Default for RequestList {
 
 /// Truncates the path to fit within PATH_WIDTH.
 fn truncate_path(path: &str) -> String {
-    if path.len() > PATH_WIDTH as usize {
-        let mut result = path[..PATH_WIDTH as usize - 3].to_string();
+    if path.chars().count() > PATH_WIDTH as usize {
+        let mut result = path
+            .chars()
+            .take(PATH_WIDTH as usize - 3)
+            .collect::<String>();
         result.push_str("...");
         result
     } else {

@@ -27,3 +27,30 @@ pub fn validate_config(config_json: &str) -> String {
         .to_string(),
     }
 }
+
+#[cfg(all(test, target_arch = "wasm32"))]
+mod wasm_tests {
+    use super::*;
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn exported_api_handles_configuration_and_decisions() {
+        let config = r#"{"version":1,"server":{},"routes":[],"unmatched":{"action":{"type":"forward","upstream":"https://example.org","response_transforms":[{"type":"set_status","status":201}]}}}"#;
+        assert_eq!(validate_config(config), r#"{"ok":true}"#);
+        let engine = WasmMockEngine::new(config).unwrap();
+        let result = engine
+            .decide(r#"{"method":"GET","path":"/abc","headers":[],"query":[],"body":"empty"}"#)
+            .unwrap();
+        let decision: serde_json::Value = serde_json::from_str(&result).unwrap();
+        let plan = &decision["Forward"]["plan"];
+        assert_eq!(plan["url"], "https://example.org/abc");
+        let transformed = engine
+            .transform_response(
+                &plan["context"].to_string(),
+                r#"{"status":200,"headers":[],"body":"empty"}"#,
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&transformed).unwrap()["status"],
+            201
+        );
+    }
+}

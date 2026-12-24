@@ -155,7 +155,7 @@ async fn test_post_request_with_json_body() {
 async fn test_forward_round_trip_via_handle_route() {
     // Bind a tiny upstream
     let upstream = axum::Router::new().route(
-        "/",
+        "/proxy",
         axum::routing::any(|| async {
             axum::http::Response::builder()
                 .status(200)
@@ -230,7 +230,7 @@ async fn test_forward_returns_502_when_upstream_unreachable() {
 }
 
 #[tokio::test]
-async fn test_forward_returns_502_when_upstream_body_exceeds_5_mi_b() {
+async fn test_forward_returns_413_when_upstream_body_exceeds_5_mi_b() {
     // Spawn an upstream that returns a 6 MiB body
     let upstream = axum::Router::new().route(
         "/*path",
@@ -278,8 +278,44 @@ async fn test_forward_returns_502_when_upstream_body_exceeds_5_mi_b() {
         .unwrap();
     assert_eq!(
         resp.status(),
-        502,
-        "expected 502 when upstream body exceeds max_response_bytes"
+        413,
+        "expected 413 when upstream body exceeds max_response_bytes"
     );
     server.shutdown();
+}
+
+#[tokio::test]
+async fn fallback_forwards_path_query_and_transforms_both_ways() {
+    let upstream=axum::Router::new().route("/base/posts/42",axum::routing::get(|uri:axum::http::Uri,headers:axum::http::HeaderMap|async move{
+        axum::Json(serde_json::json!({"query":uri.query(),"header":headers["x-test"].to_str().unwrap()}))
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/base/", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let cfg = serde_json::json!({"routes":[],"unmatched":{"action":{"type":"forward","upstream":base,
+        "request_transforms":[{"type":"remove_query","name":"gone"},{"type":"set_query","name":"added","value":"a b"},{"type":"set_header","name":"X-Test","value":"new"}],
+        "response_transforms":[{"type":"set_json_pointer","path":"/ok","value":true},{"type":"set_status","status":201}]
+    }}});
+    let engine = Arc::new(tokio::sync::RwLock::new(
+        Engine::compile(&cfg.to_string()).unwrap(),
+    ));
+    let server = HttpServer::start_server(ServerConfig::new("127.0.0.1", 0), engine, None)
+        .await
+        .unwrap();
+    let response = reqwest::Client::new()
+        .get(format!(
+            "http://{}/posts/42?gone=1&x=2",
+            server.local_addr()
+        ))
+        .header("x-test", "old")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap(),
+        serde_json::json!({"query":"added=a+b&x=2","header":"new","ok":true})
+    );
+    server.shutdown();
+    task.abort();
 }
