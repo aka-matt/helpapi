@@ -136,13 +136,30 @@ impl Outbound<'_> {
     }
 
     pub async fn send(self) -> Result<Reply, String> {
-        let client = Client::builder()
+        OutboundClient::new()?.send(self).await
+    }
+}
+
+/// One connection pool per plan. No cookies or automatic redirects between steps.
+#[derive(Clone)]
+pub struct OutboundClient(Client);
+impl OutboundClient {
+    pub fn new() -> Result<Self, String> {
+        Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(transport_error)?;
-        let request = self.build(&client)?;
+            .map(Self)
+            .map_err(transport_error)
+    }
+
+    pub fn validate(&self, request: Outbound<'_>) -> Result<(), String> {
+        request.build(&self.0).map(drop)
+    }
+
+    pub async fn send(&self, request: Outbound<'_>) -> Result<Reply, String> {
+        let request = request.build(&self.0)?;
         let start = Instant::now();
-        let mut response = client.execute(request).await.map_err(transport_error)?;
+        let mut response = self.0.execute(request).await.map_err(transport_error)?;
         let status = response.status().as_u16();
         let headers = response
             .headers()

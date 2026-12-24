@@ -342,7 +342,7 @@ mock-api <SUBCOMMAND> --help
 
 | 子命令 | 作用 |
 | --- | --- |
-| `send` | 单次发送 REST 或 SOAP 请求，加 `--tui` 进入编辑器 |
+| `send` | 发送单个 REST / SOAP 请求，或用 `-c` 执行 JSON 计划。两种方式均支持 `--tui` |
 | `run` | 启动服务（前台运行，监听 `Ctrl+C`） |
 | `validate` | 仅校验 JSON 配置，不启动服务 |
 | `schema` | 生成 JSON Schema（用于编辑器自动补全） |
@@ -406,6 +406,8 @@ mock-api version
 
 ### 7.7 `send`
 
+本节介绍单次请求。需要定时、连续发送或根据响应执行下一步时，请看 [7.8 发送计划](#78-发送计划)。
+
 `send` 直接访问 HTTP 或 HTTPS 地址，不需要 Mock 配置，也不会自动匹配本地规则。要测试本地规则，请将 URL 指向运行中的 Mock 服务。示例从仓库根目录执行，假设 `mock-api` 已加入 PATH。也可替换为 `./target/release/mock-api`。
 
 #### REST
@@ -454,6 +456,131 @@ mock-api send http://127.0.0.1:8082/soap --soap 1.2 --action urn:helpapi:Greet -
 正文原始字节写到标准输出，可以用 `> response.xml` 保存。状态码、耗时、字节数和脱敏后的响应头写到标准错误。HTTP 4xx、5xx 和发送失败返回退出码 1。HTTP 错误正文会保留，方便检查 SOAP Fault。参数解析错误返回 2。
 
 客户端验证 HTTPS 证书，不自动跟随重定向。每次请求和响应的正文各限 8 MiB，独立于 Mock 服务的 `defaults`。URL 不允许内嵌用户名或密码。命令行参数可能留在 shell 历史中，建议在 TUI 里输入敏感请求头。URL、请求正文和响应正文不自动脱敏。
+
+---
+
+### 7.8 发送计划
+
+使用 `mock-api send -c PATH` 加载发送计划。发送计划使用独立的 [JSON Schema](schemas/send.schema.json)。`run -c`、`validate -c` 和 `schema` 仍用于第 8 节的 Mock 服务配置。发送计划只在启动时加载一次，执行过程中请保持程序运行。
+
+#### 快速试用
+
+在仓库根目录打开两个终端。第一个终端启动本地服务。
+
+```bash
+mock-api run -c examples/basic.json
+```
+
+第二个终端可以依次校验、执行和查看结果。
+
+```bash
+mock-api send --config examples/send/chain.json --check
+mock-api send -c examples/send/chain.json > results.jsonl
+mock-api send -c examples/send/chain.json --tui
+mock-api send --schema > send.schema.json
+```
+
+- `--check` 会离线检查整个计划，读取引用的正文文件并校验请求格式、步骤顺序和变量引用。不会连接目标、等待定时器或发送请求。实际响应里有没有指定字段，要等执行时才能判断。
+- `--tui` 打开计划监视器，按 F5 才开始。`--check` 与 `--tui` 不能同时使用。
+- `--schema` 向标准输出写入 Draft 7 JSON Schema。编辑器也可以使用示例中的 `$schema` 相对路径。客户端不会下载 Schema。
+- 使用 `-c` 时将 URL、请求头、正文、超时等写在文件中，不能混入单次请求参数。请只运行可信配置，计划可以读取本地文件并把内容发送到指定地址。
+
+#### 示例：收到响应后再发送下一条请求
+
+下面的计划与 [chain.json](examples/send/chain.json) 一样，延时 500 毫秒后开始。`request_1` 收到完整响应并提取数据后，`request_2` 才开始。两条请求构成一轮，共执行两轮，中间等待一秒。
+
+```json
+{
+  "version": 1,
+  "delay_ms": 500,
+  "repeat": 2,
+  "interval_ms": 1000,
+  "requests": [
+    {
+      "id": "request_1",
+      "url": "http://127.0.0.1:8080/users/1",
+      "capture": { "user_id": "/id", "name": "/name" }
+    },
+    {
+      "id": "request_2",
+      "method": "POST",
+      "url": "http://127.0.0.1:8080/users?source={{user_id}}",
+      "headers": { "X-Source-User": "{{user_id}}" },
+      "json_body": { "name": "{{name}}" },
+      "expect_status": 201
+    }
+  ]
+}
+```
+
+使用默认示例时，第一条请求返回 Alice，第二条实际发送到 `/users?source=1`，正文为 `{"name":"Alice"}`。预期四次响应的状态码依次为 200、201、200、201。只需要先后执行时，按顺序列出请求即可，`capture` 和变量都可以省略。
+
+#### 常用时间设置
+
+下表中的字段放在计划顶层，与 `requests` 同级。所有毫秒数均为整数。
+
+| 场景 | 设置 |
+| --- | --- |
+| 立即发送一轮 | 只写 `version` 和 `requests` |
+| 连续发送 10 轮 | `"repeat": 10` |
+| 5 秒后发一轮 | `"delay_ms": 5000` |
+| 5 秒后连续发 10 轮，每轮结束后等 1 秒 | `"delay_ms": 5000, "repeat": 10, "interval_ms": 1000` |
+| 持续轮询，直到手动停止或遇到停止条件 | `"repeat": "forever", "interval_ms": 1000` |
+| 在指定时刻发一轮 | `"start_at": "2030-01-01T09:00:00+08:00"` |
+| 指定时刻开始，每分钟启动一次，共 60 轮 | `"start_at": "2030-01-01T01:00:00Z", "period_ms": 60000, "repeat": 60` |
+| A 完成后等 2 秒再发 B | 在 B 的请求对象里写 `"delay_ms": 2000` |
+| 每轮按 A、A、A、B 顺序执行 | 在 A 的请求对象里写 `"repeat": 3` |
+
+**固定周期与完成后等待**。例如一轮执行用了 7 秒，`interval_ms: 5000` 会让下一轮在第 12 秒开始。`period_ms: 5000` 会跳过第 5 秒的时点，在第 10 秒开始。跳过的时点不计入已执行轮数。所有请求串行，不会为了追赶时间并发补发。实际启动时间会受系统调度影响。
+
+#### 顶层字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `version` | 必填，整数 1 |
+| `requests` | 必填，非空数组。按声明顺序执行，REST 与 SOAP 可以混用 |
+| `$schema` | 可选，供编辑器引用的 Schema 地址 |
+| `start_at` | RFC 3339 时间，必须含 `Z` 或 UTC 偏移。省略或时间已过时立即开始。TUI 从按下 F5 起计算 |
+| `delay_ms` | 在上述开始时刻后额外等待一次，默认 0 |
+| `repeat` | 正整数或 `"forever"`，默认 1。指定总轮数，包含首轮 |
+| `interval_ms` | 上轮完成至下一轮开始的等待时间，默认 0。最后一轮结束直接退出 |
+| `period_ms` | 正整数，以首轮计划开始时间为基准的固定周期。与 `interval_ms` 互斥 |
+| `timeout_ms` | 每次 HTTP 请求的超时，默认 10000，可由请求单独覆盖 |
+| `on_error` | 默认 `"stop"`，请求最终失败后停止整个计划。`"continue"` 继续下一次或下一步，适合独立轮询 |
+
+#### `requests[]` 字段
+
+| 字段 | 说明 |
+| --- | --- |
+| `id` | 必填，全计划唯一。使用英文字母、数字、下划线或连字符 |
+| `url` | 必填，固定 HTTP(S) 主机的完整 URL。路径和查询值可含变量 |
+| `method` | 默认 GET。SOAP 默认且仅支持 POST |
+| `headers` | 对象，键为请求头名，值为字符串，例如 `{"Accept":"application/json"}` |
+| `json_body` | REST JSON 正文，字符串值支持变量。需要发送 JSON 字面量 null 时使用 `"body":"null"` |
+| `body` | 内联文本、XML 等，支持变量。与 `json_body`、`body_file` 三选一，也可都省略 |
+| `body_file` | 正文文件，按原始字节发送。相对路径以**配置文件所在目录**为基准，加载时读取，不替换变量 |
+| `soap`、`action` | 版本字符串 `"1.1"` 或 `"1.2"` 和可选操作 URI。需要在 `body` 或 `body_file` 中提供完整 UTF-8 XML，协议头自动设置 |
+| `timeout_ms` | 单次请求超时，正整数。每次重试单独计时 |
+| `delay_ms` | 每轮进入此步骤时等待一次，默认 0 |
+| `repeat` | 此步骤在一轮内执行的总次数，正整数，默认 1 |
+| `interval_ms` | 步骤内相邻两次执行之间的等待时间，默认 0 |
+| `expect_status` | 期望的单个 HTTP 状态码，100 到 599。省略时以 2xx 为成功 |
+| `retries`、`retry_delay_ms` | 额外重试次数及重试前等待时间，均默认 0。请求发送失败或状态码不符合预期时适用 |
+| `capture` | 从成功响应提取变量的对象，键为变量名，值为 JSON Pointer |
+
+**变量作用域**。`capture` 可以提取字符串、数字和布尔值，例如 `{"token":"/data/token","id":"/items/0/id"}`。用 `{{token}}` 等占位符在后续请求中引用，名称与步骤 ID 使用相同字符集，变量名不可重复定义。变量每轮清空，重复步骤只保留最后一次的提取结果。URL 中的替换值会百分号编码，JSON 字符串会正确转义，数字与布尔值以文本形式插入。普通 `body` 直接插入文本，XML 特殊字符需自行处理。响应缺少字段、值为 null 或非标量时，步骤失败且不重试。继续执行时，依赖缺失变量的请求会记录失败并跳过发送，避免使用旧数据。
+
+**失败与重试**。设置 `"retries": 2` 最多尝试三次。一次重试成功后，该次请求按成功计。超时并不代表服务端没有执行操作，创建订单等有副作用的请求应谨慎重试。计划不自动跟随重定向，也不自动传递 Cookie。
+
+#### 结果、退出和监视
+
+CLI 每次尝试向标准输出写一行 JSON，适合保存为 `.jsonl`。字段包括轮次 `round`、请求 `id`、步骤内序号 `index`、尝试序号 `attempt`，三个序号均从 1 开始。`ok` 和 `error` 表示结果。有响应时还包含 `status`、`elapsed_ms`、脱敏的 `headers` 和 UTF-8 文本 `body`，非 UTF-8 正文改用 `body_base64`。等待提示和执行汇总写到标准错误。请妥善保管结果文件，响应正文可能含有令牌。
+
+- CLI 所有请求最终成功返回 0。配置或请求最终失败返回 1，即使 `on_error` 允许继续。按 Ctrl+C 取消返回 130。
+- 计划 TUI 按 F5 启动或重新执行，F6 停止本次执行，PgUp / PgDn 查看最近 100 次尝试，Esc 或 q 退出。响应区预览最近一次正文的前 4 KiB。停止只取消本地等待和后续发送，已经发送的请求可能仍在服务端执行。
+- 计划 JSON 文件、每个请求正文和每个响应正文各限 8 MiB。无限执行时建议设置间隔，避免连续占用目标服务及磁盘。
+
+更多可运行示例见 [固定周期轮询](examples/send/poll.json) 和 [SOAP 顺序发送](examples/send/soap.json)。前者配合 `examples/basic.json`，后者配合 `examples/soap.json`。例如在另一个终端启动 SOAP 服务后，运行 `mock-api send -c examples/send/soap.json`，会按 1.1、1.1、1.2 的顺序发送三次。
 
 ---
 
@@ -875,6 +1002,8 @@ TUI 将敏感值显示为 `***MASKED***`。请求日志省略 Header。Body 和 
 
 ### 13.4 请求编辑器
 
+使用 `mock-api send -c examples/send/chain.json --tui` 可进入[发送计划监视器](#78-发送计划)。
+
 直接运行 `mock-api send --tui`，或在服务 TUI 中按 `s`。服务内第一次打开时会填入监听地址。例如运行 `examples/basic.json` 时，在预填的 URL 后输入 `users/1`，按 F5 即可看到 Alice 的响应。只在目标指向本地服务时，请求才会进入该服务的历史记录。
 
 | 按键 | 操作 |
@@ -1271,6 +1400,8 @@ lsof -i :8080
 ## 附录 A：CLI 速查
 
 ```bash
+mock-api send -c <PLAN.json> [--check | --tui]
+mock-api send --schema
 mock-api send [URL] [-X METHOD] [-H 'NAME: VALUE'] [-d BODY | --body-file PATH] [--soap 1.1|1.2] [--action URI] [--timeout-ms MS] [--tui]
 mock-api run --config <PATH> [--log-format pretty|json] [--mode standard|tui]
 mock-api validate --config <PATH>

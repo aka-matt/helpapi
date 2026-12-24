@@ -1,0 +1,23 @@
+{
+  "$schema": "../../schemas/send.schema.json",
+  "version": 1,
+  "requests": [
+    {
+      "id": "soap11",
+      "url": "http://127.0.0.1:8082/soap",
+      "soap": "1.1",
+      "action": "urn:helpapi:Greet",
+      "body_file": "../soap11.xml",
+      "repeat": 2,
+      "interval_ms": 250
+    },
+    {
+      "id": "soap12",
+      "delay_ms": 500,
+      "url": "http://127.0.0.1:8082/soap",
+      "soap": "1.2",
+      "action": "urn:helpapi:Greet",
+      "body_file": "../soap12.xml"
+    }
+  ]
+}

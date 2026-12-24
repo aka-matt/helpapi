@@ -14,6 +14,7 @@ The CLI binary is named `mock-api`.
 ## Features
 
 - Send REST and SOAP 1.1/1.2 requests from the CLI or an interactive editor
+- Schedule JSON request plans with delays, repetition, response captures and retries
 - Static mock responses matched by method, path, headers, query, and body
 - Upstream forwarding with request/response header, query, status and JSON body transforms
 - Path parameters (`:id`) and trailing wildcards (`/static/*`)
@@ -140,6 +141,31 @@ headers go to stderr. HTTP 4xx/5xx exits with code 1 and keeps the body.
 The default timeout is 10 seconds (`--timeout-ms`). Request and response
 bodies are each limited to 8 MiB. Redirects are returned to the caller.
 See [the client guide](user_guide.md#77-send) for details.
+
+### Run a JSON request plan
+
+Keep the basic example running and try [chain.json](examples/send/chain.json).
+It waits 500 ms, fetches a user, then sends a POST using the returned ID and
+name. After one second it runs the sequence once more.
+
+```bash
+./target/release/mock-api send --config examples/send/chain.json --check
+./target/release/mock-api send -c examples/send/chain.json > results.jsonl
+./target/release/mock-api send -c examples/send/chain.json --tui
+./target/release/mock-api send --schema > send.schema.json
+```
+
+The client waits for the full response before starting each subsequent
+request. Plan output is one JSON line per attempt. In the plan TUI, press
+F5 to start, F6 to stop, and Esc to exit. Use Ctrl+C in the CLI.
+
+Set `start_at` to an RFC 3339 timestamp with a timezone, `delay_ms` for a
+one-time delay, and `repeat` to a positive count or `"forever"`. Choose
+`interval_ms` for a pause after completion or `period_ms` for fixed start
+times with missed slots skipped. The defaults are one round and stop on error.
+
+See the [JSON Schema](schemas/send.schema.json), [polling example](examples/send/poll.json),
+[SOAP example](examples/send/soap.json) and [plan reference](user_guide.md#78-发送计划).
 
 ### Other commands
 

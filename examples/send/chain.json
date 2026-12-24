@@ -1,0 +1,22 @@
+{
+  "$schema": "../../schemas/send.schema.json",
+  "version": 1,
+  "delay_ms": 500,
+  "repeat": 2,
+  "interval_ms": 1000,
+  "requests": [
+    {
+      "id": "request_1",
+      "url": "http://127.0.0.1:8080/users/1",
+      "capture": { "user_id": "/id", "name": "/name" }
+    },
+    {
+      "id": "request_2",
+      "method": "POST",
+      "url": "http://127.0.0.1:8080/users?source={{user_id}}",
+      "headers": { "X-Source-User": "{{user_id}}" },
+      "json_body": { "name": "{{name}}" },
+      "expect_status": 201
+    }
+  ]
+}

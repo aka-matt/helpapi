@@ -16,6 +16,39 @@ use mock_runtime::Runtime;
 use ratatui::{Terminal, backend::CrosstermBackend};
 use tokio::sync::RwLock;
 
+pub(super) struct ScreenGuard;
+impl Drop for ScreenGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::execute!(std::io::stderr(), DisableBracketedPaste);
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(std::io::stderr(), LeaveAlternateScreen);
+    }
+}
+pub(super) fn screen() -> anyhow::Result<(Terminal<CrosstermBackend<std::io::Stderr>>, ScreenGuard)>
+{
+    static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
+    PANIC_HOOK_INSTALLED.call_once(|| {
+        let original = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let _ = crossterm::terminal::disable_raw_mode();
+            let _ = crossterm::execute!(
+                std::io::stderr(),
+                DisableBracketedPaste,
+                LeaveAlternateScreen
+            );
+            original(info);
+        }));
+    });
+
+    crossterm::terminal::enable_raw_mode()?;
+    let guard = ScreenGuard;
+    crossterm::execute!(std::io::stderr(), EnterAlternateScreen)?;
+    crossterm::execute!(std::io::stderr(), EnableBracketedPaste)?;
+
+    let backend = CrosstermBackend::new(std::io::stderr());
+    Ok((Terminal::new(backend)?, guard))
+}
+
 /// Interval for polling runtime events (in milliseconds).
 const EVENT_POLL_INTERVAL_MS: u64 = 100;
 
@@ -42,27 +75,7 @@ impl App {
     }
 
     async fn session(server: Option<&Self>, mut editor: Option<Composer>) -> anyhow::Result<()> {
-        static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
-        PANIC_HOOK_INSTALLED.call_once(|| {
-            let original = std::panic::take_hook();
-            std::panic::set_hook(Box::new(move |info| {
-                let _ = crossterm::terminal::disable_raw_mode();
-                let _ = crossterm::execute!(
-                    std::io::stderr(),
-                    DisableBracketedPaste,
-                    LeaveAlternateScreen
-                );
-                original(info);
-            }));
-        });
-
-        crossterm::terminal::enable_raw_mode()?;
-        crossterm::execute!(std::io::stderr(), EnterAlternateScreen)?;
-        crossterm::execute!(std::io::stderr(), EnableBracketedPaste)?;
-
-        let backend = CrosstermBackend::new(std::io::stderr());
-        let mut terminal = Terminal::new(backend)?;
-
+        let (mut terminal, _guard) = screen()?;
         let mut state = crate::tui::state::AppState::new();
 
         let mut events = if let Some(app) = server {
@@ -75,20 +88,14 @@ impl App {
             None
         };
 
-        let res = Self::run_loop(
+        Self::run_loop(
             server,
             &mut terminal,
             &mut state,
             events.as_mut(),
             &mut editor,
         )
-        .await;
-
-        let _ = crossterm::execute!(std::io::stderr(), DisableBracketedPaste);
-        let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stderr(), LeaveAlternateScreen);
-
-        res
+        .await
     }
 
     /// Main render loop.

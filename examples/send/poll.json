@@ -1,0 +1,16 @@
+{
+  "$schema": "../../schemas/send.schema.json",
+  "version": 1,
+  "repeat": 3,
+  "period_ms": 5000,
+  "timeout_ms": 2000,
+  "on_error": "continue",
+  "requests": [
+    {
+      "id": "read_users",
+      "url": "http://127.0.0.1:8080/users",
+      "retries": 1,
+      "retry_delay_ms": 500
+    }
+  ]
+}

@@ -1,5 +1,6 @@
 //! CLI commands module.
 
+pub mod plan;
 pub mod print_config;
 pub mod run;
 pub mod schema;

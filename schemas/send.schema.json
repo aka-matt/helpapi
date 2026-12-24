@@ -1,0 +1,298 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "Forever": {
+      "enum": [
+        "forever"
+      ],
+      "type": "string"
+    },
+    "OnError": {
+      "enum": [
+        "stop",
+        "continue"
+      ],
+      "type": "string"
+    },
+    "Repeat": {
+      "anyOf": [
+        {
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": "integer"
+        },
+        {
+          "$ref": "#/definitions/Forever"
+        }
+      ]
+    },
+    "Step": {
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "not": {
+            "required": [
+              "body",
+              "json_body"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "body",
+              "body_file"
+            ]
+          }
+        },
+        {
+          "not": {
+            "required": [
+              "json_body",
+              "body_file"
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "soap": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "soap"
+            ]
+          },
+          "then": {
+            "anyOf": [
+              {
+                "required": [
+                  "body"
+                ]
+              },
+              {
+                "required": [
+                  "body_file"
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "properties": {
+        "action": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "body_file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capture": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Variable name to JSON Pointer in the successful response.",
+          "type": "object"
+        },
+        "delay_ms": {
+          "default": 0,
+          "description": "Wait once on entering this step in each round.",
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "expect_status": {
+          "format": "uint16",
+          "maximum": 599.0,
+          "minimum": 100.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "type": "object"
+        },
+        "id": {
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "type": "string"
+        },
+        "interval_ms": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "json_body": true,
+        "method": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repeat": {
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "retries": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "retry_delay_ms": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "soap": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/Version"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timeout_ms": {
+          "format": "uint32",
+          "minimum": 1.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "url"
+      ],
+      "type": "object"
+    },
+    "Version": {
+      "enum": [
+        "1.1",
+        "1.2"
+      ],
+      "type": "string"
+    }
+  },
+  "not": {
+    "required": [
+      "interval_ms",
+      "period_ms"
+    ]
+  },
+  "properties": {
+    "$schema": {
+      "description": "Optional editor schema reference. Never fetched by the client.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "delay_ms": {
+      "default": 0,
+      "description": "One-time delay from launch or start_at.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": "integer"
+    },
+    "interval_ms": {
+      "description": "Wait after a round completes.",
+      "format": "uint32",
+      "minimum": 0.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "on_error": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/OnError"
+        }
+      ],
+      "default": "stop"
+    },
+    "period_ms": {
+      "description": "Fixed start cadence. Missed slots are skipped.",
+      "format": "uint32",
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "repeat": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/Repeat"
+        }
+      ],
+      "default": 1
+    },
+    "requests": {
+      "items": {
+        "$ref": "#/definitions/Step"
+      },
+      "minItems": 1,
+      "type": "array"
+    },
+    "start_at": {
+      "description": "RFC 3339 timestamp with Z or a numeric UTC offset.",
+      "format": "date-time",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "timeout_ms": {
+      "format": "uint32",
+      "minimum": 1.0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "version": {
+      "format": "uint32",
+      "maximum": 1.0,
+      "minimum": 1.0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "requests",
+    "version"
+  ],
+  "title": "Plan",
+  "type": "object"
+}

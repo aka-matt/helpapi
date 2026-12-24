@@ -103,7 +103,7 @@ impl Composer {
             timeout_ms: self.fields[TIMEOUT]
                 .parse()
                 .map_err(|_| "Enter a positive timeout in ms")?,
-            tui: false,
+            ..Default::default()
         })
     }
 

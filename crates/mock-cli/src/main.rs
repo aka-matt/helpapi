@@ -28,7 +28,7 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Send a REST or SOAP request, optionally in an interactive editor.
+    /// Send REST or SOAP requests individually or from a JSON plan.
     Send(commands::send::SendArgs),
     /// Validate a mock-api configuration file (parse + semantic checks).
     #[command(long_about = "Parse and validate a JSON configuration file without \

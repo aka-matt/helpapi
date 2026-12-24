@@ -6,8 +6,17 @@ use tokio::io::AsyncReadExt;
 
 #[derive(Args, Debug, Clone, Default)]
 pub struct SendArgs {
+    /// Run a JSON request plan instead of a single request.
+    #[arg(short,long,value_name="PATH", conflicts_with_all=["url","method","headers","body","body_file","soap","action","timeout_ms"])]
+    pub config: Option<PathBuf>,
+    /// Validate the entire plan and referenced body files without sending.
+    #[arg(long, requires = "config", conflicts_with = "tui")]
+    pub check: bool,
+    /// Print the JSON Schema for send plans.
+    #[arg(long, exclusive = true)]
+    pub schema: bool,
     /// Absolute HTTP(S) URL, including any query string.
-    #[arg(required_unless_present = "tui")]
+    #[arg(required_unless_present_any = ["tui","config","schema"])]
     pub url: Option<String>,
     /// REST method (default GET). SOAP uses POST.
     #[arg(short = 'X', long)]
@@ -80,6 +89,15 @@ impl SendArgs {
             .map_err(|e| e.to_string())
             .and_then(|rt| {
                 rt.block_on(async {
+                    if self.schema {
+                        println!("{}", super::plan::schema());
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                    if let Some(path) = self.config {
+                        return super::plan::run_file(path, self.check, self.tui)
+                            .await
+                            .map_err(|e| e.to_string());
+                    }
                     if self.tui {
                         crate::tui::run_client(self)
                             .await
