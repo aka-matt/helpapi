@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/" xmlns:demo="urn:helpapi">
+  <soap:Body>
+    <demo:Greet><demo:Name>Alice</demo:Name></demo:Greet>
+  </soap:Body>
+</soap:Envelope>

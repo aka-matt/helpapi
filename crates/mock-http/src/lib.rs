@@ -33,6 +33,7 @@ pub mod client;
 pub mod error;
 pub mod events;
 pub mod handler;
+pub mod outbound;
 pub mod server;
 pub mod tls;
 

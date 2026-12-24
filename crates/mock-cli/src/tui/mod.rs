@@ -4,6 +4,8 @@
 //! monitoring and interacting with the mock API runtime.
 
 mod app;
+mod composer;
+pub use app::run_client;
 mod event_handler;
 mod state;
 pub mod widgets;

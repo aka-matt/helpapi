@@ -1,6 +1,6 @@
 # helpapi
 
-A Rust Mock API CLI tool with WASM export capability.
+A Rust mock server, REST and SOAP client, and reusable WASM rule engine.
 
 `helpapi` reads mock rules from a JSON config, runs a local HTTP/HTTPS mock
 server, optionally forwards requests to upstream APIs with JSON Pointer
@@ -13,6 +13,7 @@ The CLI binary is named `mock-api`.
 
 ## Features
 
+- Send REST and SOAP 1.1/1.2 requests from the CLI or an interactive editor
 - Static mock responses matched by method, path, headers, query, and body
 - Upstream forwarding with request/response header, query, status and JSON body transforms
 - Path parameters (`:id`) and trailing wildcards (`/static/*`)
@@ -113,6 +114,33 @@ Then in another terminal:
 curl -i http://127.0.0.1:8080/users/1
 ```
 
+### Send REST or SOAP requests
+
+With the basic example running, try these commands in a second terminal.
+
+```bash
+./target/release/mock-api send http://127.0.0.1:8080/users/1
+./target/release/mock-api send http://127.0.0.1:8080/users -X POST -H 'Accept: application/json' -d '{"name":"Alice"}'
+./target/release/mock-api send --tui http://127.0.0.1:8080/users/1
+```
+
+The client can call any HTTP(S) endpoint without a local server. For a
+local SOAP demo, start `mock-api run -c examples/soap.json` in another terminal.
+Supply the full UTF-8 envelope and choose the matching SOAP version.
+
+```bash
+mock-api send http://127.0.0.1:8082/soap --soap 1.1 --action urn:helpapi:Greet --body-file examples/soap11.xml
+mock-api send http://127.0.0.1:8082/soap --soap 1.2 --action urn:helpapi:Greet --body-file examples/soap12.xml
+```
+
+Use `--tui` to edit before sending. Tab moves between fields, left/right on
+Mode selects the protocol, F5 sends, PgUp/PgDn scroll and Esc closes.
+CLI stdout contains the raw response body. Status, timing and masked
+headers go to stderr. HTTP 4xx/5xx exits with code 1 and keeps the body.
+The default timeout is 10 seconds (`--timeout-ms`). Request and response
+bodies are each limited to 8 MiB. Redirects are returned to the caller.
+See [the client guide](user_guide.md#77-send) for details.
+
 ### Other commands
 
 ```bash
@@ -128,7 +156,7 @@ mock-api version
 ./target/release/mock-api run --config examples/transforms.json --mode tui
 ```
 
-TUI keybindings: `q` quit, `r` reload, `c` clear history, `j/k` or arrow keys
+TUI keybindings: `s` open the request editor, `q` quit, `r` reload, `c` clear history, `j/k` or arrow keys
 to navigate, `/` filter, `Tab` switch panel, `Enter` details, `?` help.
 
 ---

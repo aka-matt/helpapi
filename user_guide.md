@@ -32,8 +32,9 @@
 
 ## 1. 项目简介
 
-`helpapi` 是一个用 **Rust** 编写的 **Mock API CLI 工具**，同时具备 **WASM 发布能力**。它的核心目标是：
+`helpapi` 是一个用 **Rust** 编写的 **Mock API 服务和 REST / SOAP 客户端**，同时具备 **WASM 发布能力**。它的核心目标是：
 
+- 通过 CLI 或 TUI 主动发送 REST、SOAP 1.1 和 SOAP 1.2 请求；
 - 从一份 JSON 规则配置中加载 Mock 规则；
 - 启动本地 HTTP / HTTPS 服务器；
 - 将传入请求按规则匹配，并二选一：
@@ -52,6 +53,7 @@
 
 | 能力 | 说明 |
 | --- | --- |
+| API 客户端 | 独立发送 REST 或 SOAP 请求，查看状态码、耗时、响应头和正文 |
 | 静态 Mock 响应 | 根据 Method / Path / Header / Query / Body 匹配，返回固定 JSON、Text 或 Binary 内容 |
 | 动态参数提取 | Path 中支持 `:param` 形式（如 `/users/:id`），可被响应模板引用 |
 | 上游转发 | 命中转发规则后，将请求转发到 `upstream`，并执行请求 / 响应转换链 |
@@ -340,6 +342,7 @@ mock-api <SUBCOMMAND> --help
 
 | 子命令 | 作用 |
 | --- | --- |
+| `send` | 单次发送 REST 或 SOAP 请求，加 `--tui` 进入编辑器 |
 | `run` | 启动服务（前台运行，监听 `Ctrl+C`） |
 | `validate` | 仅校验 JSON 配置，不启动服务 |
 | `schema` | 生成 JSON Schema（用于编辑器自动补全） |
@@ -398,6 +401,59 @@ mock-api version
 ```
 
 打印 `mock-api version <CARGO_PKG_VERSION>`。
+
+---
+
+### 7.7 `send`
+
+`send` 直接访问 HTTP 或 HTTPS 地址，不需要 Mock 配置，也不会自动匹配本地规则。要测试本地规则，请将 URL 指向运行中的 Mock 服务。示例从仓库根目录执行，假设 `mock-api` 已加入 PATH。也可替换为 `./target/release/mock-api`。
+
+#### REST
+
+先在一个终端运行 `mock-api run -c examples/basic.json`，在另一个终端执行以下命令。
+
+```bash
+mock-api send 'http://127.0.0.1:8080/users/1?lang=zh&view=full'
+mock-api send http://127.0.0.1:8080/users -X POST -H 'Accept: application/json' -H 'X-Client: helpapi' -d '{"name":"Alice"}'
+mock-api send --tui http://127.0.0.1:8080/users/1
+```
+
+第二条命令返回示例配置中的固定 HTTP 201 响应。引号可防止 shell 把 URL 中的 `&` 解释成后台运行符。
+
+| 参数 | 含义 |
+| --- | --- |
+| `URL` | HTTP(S) 完整地址，可含查询字符串。仅 `--tui` 允许先留空 |
+| `-X, --method` | REST 默认 GET。发送正文也不会自动切换到 POST，可显式设置 POST、PUT、PATCH、DELETE 等 |
+| `-H, --header` | 每次传入一条 `名称: 值`，可重复使用。请求长度和传输编码由客户端管理 |
+| `-d, --body` | 内联请求正文，与 `--body-file` 互斥 |
+| `--body-file` | 从当前工作目录的相对路径或绝对路径读取文件，按原始字节发送 |
+| `--soap 1.1` 或 `--soap 1.2` | 使用指定 SOAP 版本，方法固定为 POST |
+| `--action` | SOAP 操作 URI，无需在值中添加双引号 |
+| `--timeout-ms` | 正整数，默认 10000，包含读取 HTTP 响应的时间 |
+| `--tui` | 预填编辑器。打开时不发送，按 F5 后发送 |
+
+REST 正文可自动识别 JSON、UTF-8 文本或二进制。发送 XML、表单等内容时可用 `-H 'Content-Type: application/xml'` 等显式指定类型。
+
+#### SOAP
+
+启动 `mock-api run -c examples/soap.json`，再在另一终端分别测试两个版本。
+
+```bash
+mock-api send http://127.0.0.1:8082/soap --soap 1.1 --action urn:helpapi:Greet --body-file examples/soap11.xml
+mock-api send http://127.0.0.1:8082/soap --soap 1.2 --action urn:helpapi:Greet --body-file examples/soap12.xml
+```
+
+两个示例都会收到包含 `Hello Alice` 的 XML。示例服务根据请求头选择固定响应。客户端发送完整 UTF-8 Envelope，不解析 WSDL、不生成 XML，也不校验命名空间。请使用对应版本的 Envelope。
+
+- SOAP 1.1 使用 `text/xml; charset=utf-8` 和带双引号的 `SOAPAction` 请求头。省略操作时发送 `SOAPAction: ""`。
+- SOAP 1.2 使用 `application/soap+xml; charset=utf-8`，提供操作时在 Content-Type 中追加 `action="…"`。
+- 两个版本均自动设置协议头。不要另外用 `-H` 指定 Content-Type 或 SOAPAction。
+
+#### 输出与限制
+
+正文原始字节写到标准输出，可以用 `> response.xml` 保存。状态码、耗时、字节数和脱敏后的响应头写到标准错误。HTTP 4xx、5xx 和发送失败返回退出码 1。HTTP 错误正文会保留，方便检查 SOAP Fault。参数解析错误返回 2。
+
+客户端验证 HTTPS 证书，不自动跟随重定向。每次请求和响应的正文各限 8 MiB，独立于 Mock 服务的 `defaults`。URL 不允许内嵌用户名或密码。命令行参数可能留在 shell 历史中，建议在 TUI 里输入敏感请求头。URL、请求正文和响应正文不自动脱敏。
 
 ---
 
@@ -793,6 +849,7 @@ TUI 通常由以下面板组成（具体见 `crates/mock-cli/src/tui/widgets/`�
 
 | 按键 | 作用 |
 | --- | --- |
+| `s` | 打开 REST / SOAP 请求编辑器 |
 | `q` | 退出（同时停止服务） |
 | `r` | 重新加载配置文件 |
 | `c` | 清空请求历史 |
@@ -813,6 +870,25 @@ TUI 与日志中默认会遮罩以下 Header：
 - `set-cookie`
 
 TUI 将敏感值显示为 `***MASKED***`。请求日志省略 Header。Body 和 URL 仍可能含有敏感数据。
+
+---
+
+### 13.4 请求编辑器
+
+直接运行 `mock-api send --tui`，或在服务 TUI 中按 `s`。服务内第一次打开时会填入监听地址。例如运行 `examples/basic.json` 时，在预填的 URL 后输入 `users/1`，按 F5 即可看到 Alice 的响应。只在目标指向本地服务时，请求才会进入该服务的历史记录。
+
+| 按键 | 操作 |
+| --- | --- |
+| Tab / Shift+Tab 或 ↓ / ↑ | 切换字段，初始焦点在 URL |
+| Mode 字段的 ← / → | 切换 REST、SOAP 1.1、SOAP 1.2，切换时重设请求方法 |
+| ← / →、Home / End、Backspace / Delete | 移动光标或编辑文字 |
+| Ctrl+U | 清空当前字段 |
+| Enter | 在 Headers 和 Body 中换行，其他文本字段切到下一项 |
+| F5 或 Ctrl+S | 发送一次。发送期间不会重复提交 |
+| PgUp / PgDn | 查看响应的其他行 |
+| Esc | 关闭编辑器，有未完成的请求时停止本地等待。服务端可能已经执行了请求 |
+
+Headers 每行填写一条，支持粘贴多行。Body 与 Body file 只能填写一个。响应区显示状态、耗时、大小、响应头及最多 64 KiB 的正文预览。查看完整二进制响应请用 CLI 重定向。服务内关闭编辑器后草稿和上次响应保留在内存中，按 `s` 重新打开，退出程序后清除。
 
 ---
 
@@ -1167,7 +1243,9 @@ lsof -i :8080
 
 | 文件 | 说明 |
 | --- | --- |
-| `examples/basic.json` | 基础 Mock + 上游转发示例 |
+| `examples/proxy.json` | 上游代理示例 |
+| `examples/soap.json` | SOAP 1.1 / 1.2 本地服务，监听 8082 |
+| `examples/soap11.xml`、`examples/soap12.xml` | 对应版本的 SOAP 请求正文 |
 | `examples/basic.json` | 本地用户查询和创建 |
 | `examples/transforms.json` | 各种 Header / JSON / 延迟 / Body 转换示例 |
 | `examples/https.json` | HTTPS + JKS 证书库示例（监听 8443） |
@@ -1193,6 +1271,7 @@ lsof -i :8080
 ## 附录 A：CLI 速查
 
 ```bash
+mock-api send [URL] [-X METHOD] [-H 'NAME: VALUE'] [-d BODY | --body-file PATH] [--soap 1.1|1.2] [--action URI] [--timeout-ms MS] [--tui]
 mock-api run --config <PATH> [--log-format pretty|json] [--mode standard|tui]
 mock-api validate --config <PATH>
 mock-api schema [--output <PATH>]

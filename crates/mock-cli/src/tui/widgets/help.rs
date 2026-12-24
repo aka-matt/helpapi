@@ -29,6 +29,7 @@ impl HelpBar {
     pub fn render(&self, frame: &mut Frame<'_>, area: Rect, _state: &AppState) {
         let shortcuts = vec![
             ("q", "quit"),
+            ("s", "send REST or SOAP request"),
             ("r", "reload config"),
             ("c", "clear history"),
             ("j/k", "navigate"),

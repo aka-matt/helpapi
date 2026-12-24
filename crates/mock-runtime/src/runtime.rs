@@ -228,6 +228,10 @@ impl Runtime {
         Ok(())
     }
 
+    pub fn is_tls(&self) -> bool {
+        self.server_config.is_tls()
+    }
+
     pub fn local_addr(&self) -> Option<std::net::SocketAddr> {
         self.server.as_ref().map(HttpServer::local_addr)
     }

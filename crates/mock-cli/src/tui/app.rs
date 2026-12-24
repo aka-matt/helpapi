@@ -1,6 +1,12 @@
 //! Main TUI application.
 
+use super::composer::Composer;
+use crate::commands::send::SendArgs;
 use std::sync::Arc;
+
+pub async fn run_client(args: SendArgs) -> anyhow::Result<()> {
+    App::session(None, Some(Composer::new(args))).await
+}
 
 use crossterm::{
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind},
@@ -32,6 +38,10 @@ impl App {
 
     /// Runs the TUI application.
     pub async fn run(&self) -> anyhow::Result<()> {
+        Self::session(Some(self), None).await
+    }
+
+    async fn session(server: Option<&Self>, mut editor: Option<Composer>) -> anyhow::Result<()> {
         static PANIC_HOOK_INSTALLED: std::sync::Once = std::sync::Once::new();
         PANIC_HOOK_INSTALLED.call_once(|| {
             let original = std::panic::take_hook();
@@ -55,17 +65,24 @@ impl App {
 
         let mut state = crate::tui::state::AppState::new();
 
-        let mut event_receiver = {
-            let runtime = self.runtime.read().await;
+        let mut events = if let Some(app) = server {
+            let runtime = app.runtime.read().await;
             state.runtime_status = runtime.status();
             state.server_address = runtime.local_addr().map(|addr| addr.to_string());
             state.rule_count = runtime.rule_count().await;
-            runtime.subscribe()
+            Some(runtime.subscribe())
+        } else {
+            None
         };
 
-        let res = self
-            .run_loop(&mut terminal, &mut state, &mut event_receiver)
-            .await;
+        let res = Self::run_loop(
+            server,
+            &mut terminal,
+            &mut state,
+            events.as_mut(),
+            &mut editor,
+        )
+        .await;
 
         let _ = crossterm::execute!(std::io::stderr(), DisableBracketedPaste);
         let _ = crossterm::terminal::disable_raw_mode();
@@ -76,41 +93,72 @@ impl App {
 
     /// Main render loop.
     async fn run_loop(
-        &self,
+        server: Option<&Self>,
         terminal: &mut Terminal<CrosstermBackend<std::io::Stderr>>,
         state: &mut crate::tui::state::AppState,
-        event_receiver: &mut mock_runtime::EventReceiver,
+        mut events: Option<&mut mock_runtime::EventReceiver>,
+        editor: &mut Option<Composer>,
     ) -> anyhow::Result<()> {
-        loop {
-            if state.should_quit {
-                break;
+        let mut editing = server.is_none();
+        while !state.should_quit {
+            if let Some(receiver) = events.as_deref_mut() {
+                let wait = if editing { 1 } else { EVENT_POLL_INTERVAL_MS };
+                let (batch, lag) = receiver
+                    .drain_all_until_empty(std::time::Duration::from_millis(wait))
+                    .await;
+                state.lag_count = state.lag_count.saturating_add(lag);
+                for event in batch {
+                    state.handle_event(&event);
+                }
             }
-
-            // Poll for runtime events
-            let (events, lag) = event_receiver
-                .drain_all_until_empty(std::time::Duration::from_millis(EVENT_POLL_INTERVAL_MS))
-                .await;
-            state.lag_count = state.lag_count.saturating_add(lag);
-            for event in events {
-                state.handle_event(&event);
+            if editing {
+                let composer = editor.as_mut().expect("editor initialized on open");
+                composer.update().await;
+                terminal.draw(|frame| composer.render(frame))?;
+                if event::poll(std::time::Duration::from_millis(35))?
+                    && composer.handle(event::read()?)
+                {
+                    if server.is_none() {
+                        break;
+                    }
+                    editing = false;
+                }
+                continue;
             }
-
-            // Render the UI
-            terminal.draw(|frame| {
-                self.render_frame(frame, state);
-            })?;
-
-            // Handle keyboard input (non-blocking)
-            if let Ok(true) = crossterm::event::poll(std::time::Duration::from_millis(10)) {
+            let app = server.expect("server view");
+            terminal.draw(|frame| app.render_frame(frame, state))?;
+            if event::poll(std::time::Duration::from_millis(10))? {
                 if let Event::Key(key) = event::read()? {
-                    // Only handle key press events, not release
-                    if key.kind == KeyEventKind::Press {
-                        self.handle_key_event(key.code, state);
+                    if key.kind != KeyEventKind::Press {
+                        continue;
+                    }
+                    if !state.filter_input_mode && matches!(key.code, KeyCode::Char('s' | 'S')) {
+                        if editor.is_none() {
+                            let runtime = app.runtime.read().await;
+                            let scheme = if runtime.is_tls() { "https" } else { "http" };
+                            let url = runtime.local_addr().map(|mut addr| {
+                                if addr.ip().is_unspecified() {
+                                    addr.set_ip(if addr.is_ipv4() {
+                                        std::net::Ipv4Addr::LOCALHOST.into()
+                                    } else {
+                                        std::net::Ipv6Addr::LOCALHOST.into()
+                                    })
+                                }
+                                format!("{scheme}://{addr}/")
+                            });
+                            *editor = Some(Composer::new(SendArgs {
+                                url,
+                                timeout_ms: 10000,
+                                ..Default::default()
+                            }));
+                        }
+                        editing = true;
+                    } else {
+                        app.handle_key_event(key.code, state)
                     }
                 }
             }
         }
-
         Ok(())
     }
 
@@ -159,6 +207,8 @@ impl App {
                 Span::raw(" "),
                 Span::styled("q", Style::default().fg(Color::Yellow)),
                 Span::raw(" quit "),
+                Span::styled("s", Style::default().fg(Color::Yellow)),
+                Span::raw(" send "),
                 Span::styled("r", Style::default().fg(Color::Yellow)),
                 Span::raw(" reload "),
                 Span::styled("c", Style::default().fg(Color::Yellow)),

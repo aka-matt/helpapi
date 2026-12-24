@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8082
+  },
+  "routes": [
+    {
+      "id": "soap-11",
+      "priority": 1,
+      "match_rule": {
+        "method": "POST",
+        "path": "/soap",
+        "headers": {
+          "Content-Type": "text/xml; charset=utf-8",
+          "SOAPAction": "\"urn:helpapi:Greet\""
+        }
+      },
+      "action": {
+        "type": "mock",
+        "response": {
+          "status": 200,
+          "headers": {
+            "Content-Type": "text/xml; charset=utf-8"
+          },
+          "text_body": "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:demo=\"urn:helpapi\"><soap:Body><demo:GreetResponse>Hello Alice</demo:GreetResponse></soap:Body></soap:Envelope>"
+        }
+      }
+    },
+    {
+      "id": "soap-12",
+      "priority": 1,
+      "match_rule": {
+        "method": "POST",
+        "path": "/soap",
+        "headers": {
+          "Content-Type": "application/soap+xml; charset=utf-8; action=\"urn:helpapi:Greet\""
+        }
+      },
+      "action": {
+        "type": "mock",
+        "response": {
+          "status": 200,
+          "headers": {
+            "Content-Type": "application/soap+xml; charset=utf-8"
+          },
+          "text_body": "<soap:Envelope xmlns:soap=\"http://www.w3.org/2003/05/soap-envelope\" xmlns:demo=\"urn:helpapi\"><soap:Body><demo:GreetResponse>Hello Alice</demo:GreetResponse></soap:Body></soap:Envelope>"
+        }
+      }
+    }
+  ]
+}

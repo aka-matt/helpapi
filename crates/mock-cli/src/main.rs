@@ -12,8 +12,8 @@ use commands::Command;
 #[derive(Parser, Debug)]
 #[command(
     name = "mock-api",
-    about = "A mock API CLI tool with WASM export capability",
-    long_about = "mock-api serves as a configurable HTTP mock server: load a JSON \
+    about = "Mock server and REST or SOAP client",
+    long_about = "Use mock-api send for REST and SOAP requests. mock-api also serves as a configurable HTTP mock server: load a JSON \
                   rule config, match incoming requests against the rules, and either \
                   return a local canned response or transparently forward to an \
                   upstream API with optional JSON-Pointer transforms.\n\n\
@@ -28,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Send a REST or SOAP request, optionally in an interactive editor.
+    Send(commands::send::SendArgs),
     /// Validate a mock-api configuration file (parse + semantic checks).
     #[command(long_about = "Parse and validate a JSON configuration file without \
                             starting a server. Exits 0 on success, 1 on any error.\n\n\
@@ -94,6 +96,7 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Send(args) => args.run(),
         Commands::Validate { config } => {
             let content = match std::fs::read_to_string(&config) {
                 Ok(c) => c,
